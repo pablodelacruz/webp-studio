@@ -32,8 +32,10 @@ Definido en `.github/workflows/release.yml`. Las piezas que importan:
   forma de cambiar la versión.
 - **El gate va primero a propósito.** Publicar un artefacto que no pasó el análisis
   es peor que no publicar.
-- **Las notas salen del changelog** de `webp-studio/readme.txt`, con fallback a notas
-  autogeneradas si esa versión todavía no tiene sección.
+- **Las notas salen de `CHANGELOG.md`**, que guarda el historial completo.
+  `webp-studio/readme.txt` lleva solo la versión actual; `release.sh --notes` escribe
+  en los dos. Si la versión no tiene sección en `CHANGELOG.md`, el release sale con
+  notas autogeneradas.
 
 ## Reglas que no se rompen
 
