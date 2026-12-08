@@ -6,9 +6,10 @@
  *
  * Responsibilities:
  * - Tab navigation (roving tabindex, arrow keys, ARIA tablist pattern).
- * - Live job status polling with backoff, pause when the tab is hidden.
- * - Quality slider, number field and presets kept in sync, with debounced preview.
- * - Log rendering and clearing.
+ * - Conversion status polling (fast while a job runs, slow when idle, paused when hidden).
+ * - Lightening: pushes one batch at a time while a job is active and the page is visible.
+ * - Quality / max size controls, presets and the debounced preview.
+ * - Rewrite queue, purge of originals and backups, activity log.
  *
  * All server data arrives through the endpoints; nothing here invents state.
  */
@@ -21,17 +22,10 @@
 
 	var ajax = wps.ajaxUrl;
 	var nonce = wps.nonce;
-
-	// Guard against two admin tabs polling and driving the same queue.
-	var CHANNEL = 'wps-ui-active';
-	var isActiveTab = true;
-
-	function tabIsActive() {
-		return isActiveTab;
-	}
+	var L = wps.l10n;
 
 	/* ------------------------------------------------------------------ */
-	/* Requests                                                            */
+	/* Helpers                                                             */
 	/* ------------------------------------------------------------------ */
 
 	function post( action, data, done, fail ) {
@@ -47,14 +41,55 @@
 			if ( response && response.success ) {
 				done( response.data );
 			} else if ( fail ) {
-				var message = ( response && response.data ) ? response.data : wps.l10n.genericError;
-				fail( message );
+				fail( ( response && response.data ) ? response.data : L.genericError );
 			}
 		} ).fail( function () {
 			if ( fail ) {
-				fail( wps.l10n.networkError );
+				fail( L.networkError );
 			}
 		} );
+	}
+
+	/** sprintf for the translated templates: %d, %s, %1$d, %2$s and %%. */
+	function fmt( template ) {
+		var args = Array.prototype.slice.call( arguments, 1 );
+		var next = 0;
+
+		return String( template ).replace( /%(?:(\d+)\$)?([ds%])/g, function ( match, position, type ) {
+			if ( type === '%' ) {
+				return '%';
+			}
+			return args[ position ? position - 1 : next++ ];
+		} );
+	}
+
+	function one( count, singular, plural ) {
+		return count === 1 ? singular : fmt( plural, count );
+	}
+
+	/** Feedback line beside the step that was acted on. */
+	function say( name, message, isError ) {
+		$( '[data-feedback="' + name + '"]' ).text( message || '' ).toggleClass( 'is-error', !! isError );
+	}
+
+	/** Runs one button action: disables it, reports beside the step, then calls back. */
+	function run( $btn, action, data, feedback, onDone ) {
+		$btn.prop( 'disabled', true );
+
+		post( action, data, function ( res ) {
+			$btn.prop( 'disabled', false );
+			say( feedback, res.message );
+			if ( onDone ) {
+				onDone( res );
+			}
+		}, function ( message ) {
+			$btn.prop( 'disabled', false );
+			say( feedback, message, true );
+		} );
+	}
+
+	function visible() {
+		return ! document.hidden;
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -119,6 +154,7 @@
 		var initial = $tabs.filter( '[aria-selected="true"]' ).attr( 'data-tab' );
 		try {
 			var stored = window.sessionStorage.getItem( 'wps-tab' );
+			// An id stored by an older version matches no tab and is ignored.
 			if ( stored && $tabs.filter( '[data-tab="' + stored + '"]' ).length ) {
 				initial = stored;
 			}
@@ -130,76 +166,84 @@
 	}
 
 	/* ------------------------------------------------------------------ */
-	/* Status rendering                                                    */
+	/* Conversion status                                                   */
 	/* ------------------------------------------------------------------ */
 
 	var STATE_LABELS = {
-		idle: wps.l10n.stateIdle,
-		preparing: wps.l10n.statePreparing,
-		queued: wps.l10n.stateQueued,
-		running: wps.l10n.stateRunning,
-		done: wps.l10n.stateDone,
-		done_with_issues: wps.l10n.stateDoneWithIssues,
-		failed: wps.l10n.stateFailed,
-		unknown: wps.l10n.stateUnknown
+		idle: L.stateIdle,
+		preparing: L.statePreparing,
+		queued: L.stateQueued,
+		running: L.stateRunning,
+		done: L.stateDone,
+		done_with_issues: L.stateDoneWithIssues,
+		failed: L.stateFailed,
+		misconfigured: L.stateMisconfigured,
+		unknown: L.stateUnknown
 	};
 
+	function isBusy( state ) {
+		return state === 'running' || state === 'preparing' || state === 'queued';
+	}
+
+	/** Label and message only: safe to call without counters (connection lost). */
+	function renderState( state, message ) {
+		var $step = $( '[data-step="convert"]' );
+
+		$step.find( '.wps-status' ).attr( 'data-state', state );
+		$step.find( '.wps-status__label' ).text( STATE_LABELS[ state ] || state );
+		// "Idle" already says everything the button below says.
+		$step.find( '.wps-status__message' ).text( state === 'idle' ? '' : ( message || '' ) );
+	}
+
 	function renderStatus( data ) {
-		var $status = $( '.wps-status' );
 		var state = data.state || 'unknown';
+		var $step = $( '[data-step="convert"]' );
 
-		$status.attr( 'data-state', state );
-		$( '.wps-status__label' ).text( STATE_LABELS[ state ] || state );
-		$( '.wps-status__message' ).text( data.message || '' );
+		renderState( state, data.message );
 
-		// Library coverage, distinct from this run's progress.
 		if ( typeof data.coverage === 'number' ) {
 			$( '.wps-coverage__fill' ).css( 'width', data.coverage + '%' )
 				.toggleClass( 'is-complete', data.coverage >= 100 );
+			$( '.wps-coverage' ).attr( 'aria-valuenow', data.coverage );
 			$( '.wps-summary__percent' ).text( data.coverage + '%' );
 		}
 
-		// Metrics.
 		$( '[data-metric="total"]' ).text( data.total );
 		$( '[data-metric="converted"]' ).text( data.converted );
 		$( '[data-metric="pending"]' ).text( data.pending );
 
-		// Run metrics, labelled separately so they are not read as inventory.
+		$( '[data-tab-count-n]' ).text( data.pending );
+		$( '[data-tab-count="pending"]' ).prop( 'hidden', ! ( data.pending > 0 ) );
+
 		$( '[data-run="processed"]' ).text( data.processed );
 		$( '[data-run="skipped"]' ).text( data.skipped );
-		$( '[data-run="updated"]' ).text( data.updated || wps.l10n.never );
+		$( '[data-run="updated"]' ).text( data.updated || L.never );
 
-		$( '[data-tab-count="pending"]' ).text( data.pending );
-
-		// Run progress bar only makes sense with a stable total.
-		var $job = $( '.wps-job' );
+		// A progress bar only makes sense with a stable total.
+		var $job = $step.find( '[data-job="convert"]' );
 		if ( data.runTotal > 0 ) {
-			$job.show();
-			$( '.wps-job__fill' ).css( 'width', Math.min( 100, Math.round( ( data.processed / data.runTotal ) * 100 ) ) + '%' );
-			$( '.wps-job__text' ).text( wps.l10n.runProgress
-				.replace( '%1$d', data.processed )
-				.replace( '%2$d', data.runTotal ) );
+			$job.prop( 'hidden', false );
+			$job.find( '.wps-job__fill' ).css( 'width', Math.min( 100, Math.round( ( data.processed / data.runTotal ) * 100 ) ) + '%' );
+			$job.find( '.wps-job__text' ).text( fmt( L.runProgress, data.processed, data.runTotal ) );
 		} else {
-			$job.hide();
+			$job.prop( 'hidden', true );
 		}
 
-		// Convert button reflects the real state and never starts a second job.
-		var $convert = $( '[data-action="convert"]' );
-		var busy = ( state === 'running' || state === 'preparing' || state === 'queued' );
-
-		$convert.prop( 'disabled', busy || data.pending === 0 );
-		$convert.text( data.pending > 0
-			? wps.l10n.convertN.replace( '%d', data.pending )
-			: wps.l10n.convertedAll );
+		// The button reflects the real state and never starts a second job.
+		$step.find( '[data-action="convert"]' )
+			.prop( 'disabled', isBusy( state ) || ! ( data.pending > 0 ) )
+			.text( data.pending > 0 ? one( data.pending, L.convertOne, L.convertN ) : L.convertedAll );
 	}
 
 	/* ------------------------------------------------------------------ */
-	/* Polling                                                             */
+	/* Polling: fast while a job runs, slow otherwise                      */
 	/* ------------------------------------------------------------------ */
 
+	var POLL_FAST = 3000;
+	var POLL_IDLE = 30000;
+	var POLL_MAX = 60000;
 	var pollTimer = null;
-	var pollDelay = 3000;
-	var POLL_MAX = 20000;
+	var pollDelay = POLL_FAST;
 	var lastRunSignature = '';
 
 	function stopPolling() {
@@ -211,103 +255,129 @@
 
 	function schedulePoll( delay ) {
 		stopPolling();
-		if ( ! tabIsActive() ) {
+		if ( ! visible() ) {
 			return;
 		}
-		pollTimer = window.setTimeout( poll, delay || pollDelay );
+		pollTimer = window.setTimeout( function () {
+			refreshStatus( false );
+		}, delay );
 	}
 
 	function refreshStatus( initial ) {
-		if ( ! tabIsActive() ) {
+		if ( ! visible() ) {
 			return;
 		}
 
 		post( 'wp_image_webp_converter_get_status', {}, function ( data ) {
-			pollDelay = 3000;
+			pollDelay = POLL_FAST;
 			renderStatus( data );
 
-			// Discard stale responses: if the run identity changed, the newer
-			// response is the one that counts and we ask again straight away.
+			// A changed run identity means new log entries are likely.
 			var signature = data.runId + ':' + data.cursor;
 			if ( initial || signature !== lastRunSignature ) {
 				lastRunSignature = signature;
 				refreshLog();
 			}
 
-			var active = ( data.state === 'running' || data.state === 'preparing' || data.state === 'queued' );
-			schedulePoll( active ? pollDelay : null );
+			schedulePoll( isBusy( data.state ) ? POLL_FAST : POLL_IDLE );
 		}, function () {
 			// A transport error is not a job failure. Back off and keep asking;
 			// never restart work because the browser lost the connection.
 			pollDelay = Math.min( POLL_MAX, pollDelay * 2 );
-			renderStatus( { state: 'unknown', message: wps.l10n.connectionLost } );
+			renderState( 'unknown', L.connectionLost );
 			schedulePoll( pollDelay );
 		} );
 	}
 
-	function poll() {
-		refreshStatus( false );
-	}
+	/* ------------------------------------------------------------------ */
+	/* Activity log                                                        */
+	/* ------------------------------------------------------------------ */
 
 	function refreshLog( page ) {
-		post( 'wp_image_webp_converter_get_history', { page: page || 1 }, function ( data ) {
-			renderLog( data.entries || [], data );
+		page = page || 1;
+
+		post( 'wp_image_webp_converter_get_history', { page: page }, function ( data ) {
+			renderLog( data.entries || [], data, page > 1 );
 		} );
 	}
 
-	function renderLog( entries, data ) {
+	function renderLog( entries, data, append ) {
 		var $log = $( '.wps-log' );
-		$log.empty();
 
-		if ( ! entries.length ) {
-			$log.append( '<li class="wps-log__empty">' + wps.l10n.noActivity + '</li>' );
-		} else {
-			$.each( entries, function ( i, entry ) {
-				var $li = $( '<li class="wps-log__entry"></li>' ).attr( 'data-level', entry.level );
-				$li.append( $( '<span class="wps-log__meta"></span>' ).text( entry.time ) );
-				$li.append( document.createTextNode( entry.message ) );
-				$log.append( $li );
-			} );
+		if ( ! append ) {
+			$log.empty();
+		}
+		$log.children( '.wps-log__empty' ).remove();
+
+		$.each( entries, function ( i, entry ) {
+			var $li = $( '<li class="wps-log__entry"></li>' ).attr( 'data-level', entry.level );
+			$li.append( $( '<span class="wps-log__meta"></span>' ).text( entry.time ) );
+			$li.append( document.createTextNode( entry.message ) );
+			$log.append( $li );
+		} );
+
+		if ( ! $log.children().length ) {
+			$log.append( $( '<li class="wps-log__empty"></li>' ).text( L.noActivity ) );
 		}
 
 		var $more = $( '[data-action="more-log"]' );
-		if ( data && data.total > ( data.page * data.perPage ) ) {
-			$more.show().text( wps.l10n.showMore );
-		} else {
-			$more.hide();
-		}
+		$more.attr( 'data-page', data.page );
+		$more.prop( 'hidden', ! ( data.total > data.page * data.perPage ) );
 	}
 
 	/* ------------------------------------------------------------------ */
-	/* Quality + preview                                                   */
+	/* Settings: quality, max size, presets, preview                       */
 	/* ------------------------------------------------------------------ */
 
-	function initQuality() {
+	function initSettings() {
 		var $slider = $( '[data-control="quality-slider"]' );
 		var $number = $( '[data-control="quality-number"]' );
-		var $value = $( '[data-control="quality-value"]' );
+		var $size = $( '[data-control="max-size"]' );
 
 		if ( ! $slider.length ) {
 			return;
 		}
 
+		var maxQuality = parseInt( $slider.attr( 'max' ), 10 ) || 95;
 		var timer = null;
 		var seq = 0;
 
-		function clamp( value ) {
-			value = parseInt( value, 10 );
-			if ( isNaN( value ) ) {
-				value = 80;
-			}
-			return Math.max( 0, Math.min( 100, value ) );
+		function syncPresets( target ) {
+			var current = parseInt( $( '[data-control="' + target + '"]' ).val(), 10 );
+
+			$( '[data-preset][data-target="' + target + '"]' ).each( function () {
+				$( this ).attr( 'aria-pressed', parseInt( $( this ).attr( 'data-preset' ), 10 ) === current ? 'true' : 'false' );
+			} );
 		}
 
-		function apply( value ) {
-			value = clamp( value );
+		function clampQuality( value ) {
+			value = parseInt( value, 10 );
+			if ( isNaN( value ) ) {
+				value = 88;
+			}
+			return Math.max( 0, Math.min( maxQuality, value ) );
+		}
+
+		function applyQuality( value ) {
+			value = clampQuality( value );
 			$slider.val( value );
 			$number.val( value );
-			$value.text( value );
+			syncPresets( 'quality-number' );
 			return value;
+		}
+
+		// The server turns 1-319 into 320 and anything above 10000 into 10000: say so
+		// in the field instead of letting the saved value surprise the user.
+		function clampSize() {
+			var value = parseInt( $size.val(), 10 );
+
+			if ( isNaN( value ) || value <= 0 ) {
+				value = 0;
+			} else {
+				value = Math.max( 320, Math.min( 10000, value ) );
+			}
+			$size.val( value );
+			syncPresets( 'max-size' );
 		}
 
 		function requestPreview( quality ) {
@@ -316,7 +386,7 @@
 			var $status = $( '[data-preview="status"]' );
 
 			$item.addClass( 'is-loading' );
-			$status.text( wps.l10n.previewGenerating );
+			$status.text( L.previewGenerating );
 
 			post( 'wp_image_webp_converter_preview', { quality: quality }, function ( data ) {
 				// A slower earlier request must not overwrite a newer result.
@@ -331,15 +401,11 @@
 				var $delta = $( '[data-preview="delta"]' ).removeClass( 'is-good is-warn is-neutral' );
 
 				if ( data.savings > 0 ) {
-					$delta.addClass( 'is-good' ).text(
-						wps.l10n.previewSaving.replace( '%1$d', data.savings ).replace( '%2$s', data.jpegLabel ).replace( '%3$s', data.sizeLabel )
-					);
+					$delta.addClass( 'is-good' ).text( fmt( L.previewSaving, data.savings, data.jpegLabel, data.sizeLabel ) );
 				} else if ( data.savings < 0 ) {
-					$delta.addClass( 'is-warn' ).text(
-						wps.l10n.previewHeavier.replace( '%1$d', Math.abs( data.savings ) ).replace( '%2$s', data.jpegLabel )
-					);
+					$delta.addClass( 'is-warn' ).text( fmt( L.previewHeavier, Math.abs( data.savings ), data.jpegLabel ) );
 				} else {
-					$delta.addClass( 'is-neutral' ).text( wps.l10n.previewSame );
+					$delta.addClass( 'is-neutral' ).text( L.previewSame );
 				}
 
 				$status.text( '' );
@@ -348,7 +414,7 @@
 					return;
 				}
 				$item.removeClass( 'is-loading' );
-				$status.text( message || wps.l10n.previewFailed );
+				$status.text( message || L.previewFailed );
 			} );
 		}
 
@@ -360,118 +426,287 @@
 		}
 
 		$slider.on( 'input change', function () {
-			var value = apply( $( this ).val() );
-			schedulePreview( value );
+			schedulePreview( applyQuality( $( this ).val() ) );
 		} );
 
-		$number.on( 'input change', function () {
-			var value = apply( $( this ).val() );
-			schedulePreview( value );
+		// While typing the field is left alone: only a valid value moves the slider,
+		// presets and preview. It is normalised when the user is done ('change').
+		$number.on( 'input', function () {
+			var raw = $.trim( $( this ).val() );
+			var value = parseInt( raw, 10 );
+
+			if ( /^\d+$/.test( raw ) && value >= 0 && value <= maxQuality ) {
+				$slider.val( value );
+				syncPresets( 'quality-number' );
+				schedulePreview( value );
+			}
 		} );
+
+		$number.on( 'change', function () {
+			schedulePreview( applyQuality( $( this ).val() ) );
+		} );
+
+		$size.on( 'input', function () {
+			syncPresets( 'max-size' );
+		} );
+		$size.on( 'change', clampSize );
 
 		$( '[data-preset]' ).on( 'click', function () {
-			var value = apply( $( this ).attr( 'data-preset' ) );
-			schedulePreview( value );
+			var $target = $( '[data-control="' + $( this ).attr( 'data-target' ) + '"]' );
+
+			$target.val( $( this ).attr( 'data-preset' ) ).trigger( 'input' ).trigger( 'change' );
 		} );
 
-		// First render of the preview uses the stored quality.
-		requestPreview( apply( $slider.val() ) );
+		$( '[data-control="delete-original"]' ).on( 'change', function () {
+			$( '#wps-originals-warning' ).prop( 'hidden', $( '[data-control="delete-original"]:checked' ).val() !== '1' );
+		} );
+
+		// Unsaved-changes marker: the library actions always use the saved values.
+		var $form = $( '[data-form="settings"]' );
+		$form.on( 'input change', 'input', function () {
+			$( '[data-role="dirty"]' ).text( L.unsavedChanges );
+		} );
+
+		applyQuality( $slider.val() );
+		syncPresets( 'max-size' );
+		requestPreview( clampQuality( $slider.val() ) );
 	}
 
 	/* ------------------------------------------------------------------ */
-	/* Actions                                                             */
+	/* Step 1: convert                                                     */
 	/* ------------------------------------------------------------------ */
 
-	function initActions() {
+	function initConvert() {
 		$( '[data-action="convert"]' ).on( 'click', function () {
 			var $btn = $( this );
+			var $step = $btn.closest( '[data-step]' );
 			var count = parseInt( $( '[data-metric="pending"]' ).text(), 10 ) || 0;
 
 			if ( count <= 0 ) {
 				return;
 			}
 
-			var message = wps.l10n.confirmConvert.replace( '%d', count );
-			if ( $( '[data-control="delete-original"]:checked' ).length ) {
-				message += ' ' + wps.l10n.confirmIrreversible;
-			}
-			message += '\n\n' + wps.l10n.confirmQuality.replace( '%d', $( '[data-control="quality-value"]' ).text() );
+			// The run uses the SAVED settings, so the confirmation reads them from the
+			// markup the server rendered, never from the form.
+			var maxSize = parseInt( $step.attr( 'data-max-size' ), 10 ) || 0;
+			var message = fmt( L.confirmConvert, count ) + ' ' + fmt( L.confirmQuality, parseInt( $step.attr( 'data-quality' ), 10 ) );
 
-			// A native confirm is the accessible baseline here: it blocks, is
-			// keyboard operable and needs no focus trap. The mockup's inline
-			// dialog is not carried over because it has no focus management.
+			if ( maxSize > 0 ) {
+				message += ' ' + fmt( L.confirmMaxSize, maxSize );
+			}
+			if ( $step.attr( 'data-delete-original' ) === '1' ) {
+				message += '\n\n' + L.confirmIrreversible;
+			}
+
 			if ( ! window.confirm( message ) ) {
 				return;
 			}
 
 			$btn.prop( 'disabled', true );
 
-			post( 'wp_image_webp_converter_start_run', {}, function () {
+			post( 'wp_image_webp_converter_start_run', {}, function ( data ) {
+				say( 'convert', data.message );
 				lastRunSignature = '';
-				pollDelay = 3000;
+				pollDelay = POLL_FAST;
 				refreshStatus( true );
 			}, function ( msg ) {
 				$btn.prop( 'disabled', false );
-				$( '[data-role="convert-feedback"]' ).text( msg );
+				say( 'convert', msg, true );
 			} );
 		} );
+	}
 
-		$( '[data-action="clear-log"]' ).on( 'click', function () {
-			if ( ! window.confirm( wps.l10n.confirmClearLog ) ) {
+	/* ------------------------------------------------------------------ */
+	/* Step 2: lighten                                                     */
+	/* ------------------------------------------------------------------ */
+
+	var lightenState = wps.lighten || {};
+	var pumping = false;
+	var pumpTimer = null;
+	var pumpBackoff = 0;
+	var looping = false;
+
+	function lightenText( p ) {
+		if ( ! p.active && ! ( p.checked > 0 ) && ! p.finished ) {
+			return L.lightenNone;
+		}
+
+		var text = fmt( L.lightenProgress, p.checked, p.total, p.lightened, p.savedLabel );
+		if ( p.failed > 0 ) {
+			text += fmt( L.lightenFailed, p.failed );
+		}
+
+		var lead = p.active ? L.lightenRunning : ( p.finished ? L.lightenDone : L.lightenStopped );
+
+		return lead + ' ' + text;
+	}
+
+	function renderLighten( p ) {
+		if ( ! p ) {
+			return;
+		}
+		lightenState = p;
+
+		var $step = $( '[data-step="lighten"]' );
+		var idle = ! p.active && ! ( p.checked > 0 ) && ! p.finished;
+
+		$step.find( '[data-job="lighten"]' ).prop( 'hidden', idle );
+		$step.find( '[data-job="lighten"] .wps-job__fill' ).css( 'width', ( p.percent || 0 ) + '%' );
+		$step.find( '[data-lighten="text"]' ).text( lightenText( p ) );
+
+		$( '[data-lighten-action="start"]' ).prop( 'disabled', !! p.active );
+		$( '[data-lighten-action="stop"]' ).prop( 'hidden', ! p.active );
+
+		// Undo and delete are refused by the server while a job runs.
+		$( '[data-lighten="undo-box"]' ).prop( 'hidden', ! ( p.backups > 0 ) );
+		$( '[data-lighten-action="restore"]' )
+			.prop( 'disabled', !! p.active || looping )
+			.text( one( p.backups, L.undoOne, L.undoN ) );
+
+		var backups = p.backups > 0
+			? ( p.backupLabel ? fmt( L.backupsSome, p.backups, p.backupLabel ) : fmt( L.backupsCount, p.backups ) )
+			: L.backupsNone;
+		$( '[data-lighten="backups"]' ).text( backups );
+		$( '[data-lighten-action="purge"]' ).prop( 'disabled', ! ( p.backups > 0 ) || !! p.active || looping );
+	}
+
+	function stopPump() {
+		window.clearTimeout( pumpTimer );
+		pumpTimer = null;
+	}
+
+	/** One request at a time, only while the page is visible. */
+	function pump() {
+		stopPump();
+
+		if ( pumping || ! lightenState.active || ! visible() ) {
+			return;
+		}
+
+		pumping = true;
+
+		post( 'wp_image_webp_converter_lighten_batch', {}, function ( data ) {
+			pumping = false;
+			renderLighten( data.progress );
+
+			var locked = data.result && data.result.reason === 'locked';
+			pumpBackoff = locked ? Math.min( 30000, ( pumpBackoff || 2000 ) * 2 ) : 0;
+
+			if ( ! data.progress.active ) {
+				say( 'lighten', '' );
+				refreshLog();
 				return;
 			}
 
-			post( 'wp_image_webp_converter_clear_history', {}, function () {
+			say( 'lighten', locked ? L.lightenWaiting : '' );
+			pumpTimer = window.setTimeout( pump, pumpBackoff );
+		}, function ( message ) {
+			pumping = false;
+			pumpBackoff = Math.min( 30000, ( pumpBackoff || 2000 ) * 2 );
+			say( 'lighten', message, true );
+			pumpTimer = window.setTimeout( pump, pumpBackoff );
+		} );
+	}
+
+	/** Restore or purge, repeated while the server reports progress. */
+	function backupLoop( $btn, action, data, feedback, template ) {
+		var last = Infinity;
+
+		function finish() {
+			looping = false;
+			$btn.prop( 'disabled', false );
+			renderLighten( lightenState );
+		}
+
+		function step() {
+			post( action, data, function ( res ) {
+				renderLighten( res.progress );
+
+				var remaining = res.result.remaining;
+
+				if ( res.result.reason === 'budget' && remaining > 0 && remaining < last ) {
+					last = remaining;
+					say( feedback, fmt( template, remaining ) );
+					step();
+					return;
+				}
+
+				finish();
+				say( feedback, res.message );
+			}, function ( message ) {
+				finish();
+				say( feedback, message, true );
+			} );
+		}
+
+		looping = true;
+		$btn.prop( 'disabled', true );
+		renderLighten( lightenState );
+		step();
+	}
+
+	function initLighten() {
+		if ( ! $( '[data-step="lighten"]' ).length ) {
+			return;
+		}
+
+		$( '[data-lighten-action="start"]' ).on( 'click', function () {
+			run( $( this ), 'wp_image_webp_converter_lighten_start', {}, 'lighten', function ( res ) {
+				renderLighten( res.progress );
+				pumpBackoff = 0;
+				pump();
+			} );
+		} );
+
+		$( '[data-lighten-action="stop"]' ).on( 'click', function () {
+			run( $( this ), 'wp_image_webp_converter_lighten_stop', {}, 'lighten', function ( res ) {
+				renderLighten( res.progress );
 				refreshLog();
 			} );
 		} );
 
-		$( '[data-action="more-log"]' ).on( 'click', function () {
-			var page = parseInt( $( this ).attr( 'data-page' ), 10 ) || 1;
-			$( this ).attr( 'data-page', page + 1 );
-			refreshLog( page + 1 );
+		$( '[data-lighten-action="restore"]' ).on( 'click', function () {
+			if ( ! window.confirm( fmt( L.confirmRestore, lightenState.backups ) ) ) {
+				return;
+			}
+			backupLoop( $( this ), 'wp_image_webp_converter_lighten_restore', {}, 'lighten', L.restoring );
 		} );
 
-		$( '[data-action="toggle-activity"]' ).on( 'click', function () {
-			var $btn = $( this );
-			$btn.prop( 'disabled', true );
-
-			post( 'wp_image_webp_converter_toggle_activity', {}, function ( data ) {
-				$btn.prop( 'disabled', false );
-				$( '[data-role="activity-state"]' ).text( data.activity_log ? wps.l10n.enabled : wps.l10n.disabled );
-				$( '[data-role="activity-feedback"]' ).text( data.message );
-				$btn.toggleClass( 'wps-btn--primary', !! data.activity_log );
-				$btn.attr( 'aria-pressed', data.activity_log ? 'true' : 'false' );
-				$btn.text( data.activity_log ? wps.l10n.disable : wps.l10n.enable );
-			} );
+		$( '[data-lighten-action="purge"]' ).on( 'click', function () {
+			if ( ! window.confirm( fmt( L.confirmPurgeBackups, lightenState.backups ) ) ) {
+				return;
+			}
+			backupLoop( $( this ), 'wp_image_webp_converter_lighten_purge', { confirm: '1' }, 'backups', L.purgingBackups );
 		} );
 
-		// Unsaved-changes marker: configuration must never silently apply to a run.
-		var form = $( '[data-form="settings"]' )[0];
-
-		if ( form ) {
-			var $dirty = $( '[data-role="dirty"]' );
-
-			$( 'input, select', form ).on( 'change', function () {
-				$dirty.text( wps.l10n.unsavedChanges ).show();
-			} );
-
-			$( form ).on( 'submit', function () {
-				$dirty.hide();
-			} );
-		}
+		renderLighten( lightenState );
+		// A job left running by an earlier visit resumes here.
+		pump();
 	}
 
 	/* ------------------------------------------------------------------ */
-	/* Rewrite queue                                                        */
+	/* Step 3 and 4: rewrite queue, purge of originals                     */
 	/* ------------------------------------------------------------------ */
 
 	function queueOptions() {
-		var $dry = $( '[data-queue-option="dry_run"]:checked' ).length > 0;
-		var $restart = $( '[data-queue-option="restart"]:checked' ).length > 0;
-		var $revisions = $( '[data-queue-option="include_revisions"]:checked' ).length > 0;
+		return {
+			dry_run: $( '[data-queue-option="dry_run"]:checked' ).length > 0,
+			restart: $( '[data-queue-option="restart"]:checked' ).length > 0,
+			include_revisions: $( '[data-queue-option="include_revisions"]:checked' ).length > 0
+		};
+	}
 
-		return { dry_run: $dry, restart: $restart, include_revisions: $revisions };
+	function blockerKey( purge ) {
+		if ( ! ( purge.pending > 0 ) ) {
+			return '';
+		}
+		if ( purge.openRewrite > 0 ) {
+			return 'rewrite_pending';
+		}
+		if ( purge.ready !== false ) {
+			return '';
+		}
+		return purge.blocker || 'scan_incomplete';
 	}
 
 	function renderQueue( data ) {
@@ -480,58 +715,64 @@
 		}
 
 		var counts = data.counts || {};
+		var purge = data.purge || {};
 		var handled = ( counts.done || 0 ) + ( counts.skipped || 0 ) + ( counts.failed || 0 );
 		var total = handled + ( counts.pending || 0 );
-		var percent = total > 0 ? Math.round( ( handled / total ) * 100 ) : 0;
+		var pending = counts.pending || 0;
 
-		$( '[data-queue="pending"]' ).text( counts.pending || 0 );
+		$( '[data-queue="pending"]' ).text( pending );
 		$( '[data-queue="done"]' ).text( counts.done || 0 );
 		$( '[data-queue="replacements"]' ).text( data.replacements || 0 );
 
-		// Pending purges. Read from the server payload, never inferred here.
-		var purge = data.purge || {};
+		$( '[data-queue="job"]' ).prop( 'hidden', ! ( total > 0 ) );
+		$( '[data-queue="fill"]' ).css( 'width', ( total > 0 ? Math.round( ( handled / total ) * 100 ) : 0 ) + '%' );
+		$( '[data-queue="progress"]' ).text( fmt( L.queueProgress, handled, total ) );
+		$( '[data-queue="summary"]' ).text( fmt( L.queueSummary, counts.skipped || 0, counts.failed || 0, ( L.queueScanPhase || {} )[ data.phase ] || data.phase || '' ) );
 
+		// The scan is the main action until there is something to rewrite.
+		$( '[data-queue-action="enqueue"]' ).toggleClass( 'wps-btn--primary', ! ( pending > 0 ) );
+		$( '[data-queue-action="process"]' )
+			.toggleClass( 'wps-btn--primary', pending > 0 )
+			.prop( 'disabled', ! ( pending > 0 ) )
+			.text( pending > 0 ? one( pending, L.updateOne, L.updateN ) : L.updateNone );
+		$( '[data-queue-action="rollback"]' ).prop( 'disabled', ! ( data.logOpen > 0 ) );
+		$( '[data-queue-action="purge-step-1"]' ).prop( 'disabled', ! ( data.logTotal > 0 ) );
+		$( '[data-queue="tables-notice"]' ).prop( 'hidden', !! data.tablesReady );
+
+		var $reasons = $( '[data-queue="reasons"]' );
+		var $body = $reasons.find( 'tbody' ).empty();
+		$.each( data.reasons || [], function ( i, row ) {
+			$body.append(
+				$( '<tr></tr>' )
+					.append( $( '<th scope="row"></th>' ).text( ( L.queueReasons || {} )[ row.reason ] || row.reason ) )
+					.append( $( '<td></td>' ).text( row.count ) )
+			);
+		} );
+		$reasons.prop( 'hidden', ! ( data.reasons && data.reasons.length ) );
+
+		var $last = $( '[data-queue="last"]' );
+		if ( data.last ) {
+			$last.text( fmt( L.queueLast, data.last.queueId, data.last.replacements, data.last.createdAt ) ).prop( 'hidden', false );
+		} else {
+			$last.prop( 'hidden', true );
+		}
+
+		// Originals.
 		$( '[data-queue="purge-pending"]' ).text( purge.pending || 0 );
 		$( '[data-queue="purge-waiting"]' ).text( purge.waiting || 0 );
 		$( '[data-queue="purge-deleted"]' ).text( data.purgeLogTotal || 0 );
 
-		// The button is only ever enabled for work that actually exists. It is
-		// deliberately NOT disabled while the reference index is incomplete:
-		// pressing it must be able to explain why nothing was deleted, which is
-		// more useful than a control that silently does nothing.
-		$( '[data-queue-action="purge-originals"]' ).prop( 'disabled', ! ( purge.pending > 0 ) );
+		// Not disabled while the index is incomplete: pressing it must be able to
+		// explain why nothing was deleted.
+		$( '[data-queue-action="purge-originals"], [data-queue-action="purge-simulate"]' ).prop( 'disabled', ! ( purge.pending > 0 ) );
 
-		$( '[data-queue="purge-blocked"]' ).prop( 'hidden', ! ( purge.pending > 0 && purge.ready === false ) );
-		$( '[data-queue="purge-open"]' ).prop( 'hidden', ! ( data.purge && data.purge.openRewrite > 0 ) );
+		var key = blockerKey( purge );
+		var templates = L.purgeBlocked || {};
+		var template = templates[ key ] || templates.other || '';
+		$( '[data-queue="purge-blocked"]' ).prop( 'hidden', key === '' );
+		$( '[data-queue="purge-blocked-text"]' ).text( key === '' ? '' : fmt( template, key === 'rewrite_pending' ? purge.openRewrite : key ) );
 
-		$( '[data-queue="fill"]' ).css( 'width', percent + '%' );
-		$( '[data-queue="progress"]' ).text( wps.l10n.queueProgress
-			.replace( '%1$d', handled )
-			.replace( '%2$d', total ) );
-
-		$( '[data-queue="summary"]' ).text( wps.l10n.queueSummary
-			.replace( '%1$d', counts.skipped || 0 )
-			.replace( '%2$d', counts.failed || 0 )
-			.replace( '%3$s', ( wps.l10n.queueScanPhase || {} )[ data.phase ] || data.phase || '' ) );
-
-		$( '[data-queue-action="install"]' ).prop( 'hidden', !! data.tablesReady );
-		$( '[data-queue-action="process"]' ).prop( 'disabled', ! ( counts.pending > 0 ) );
-		$( '[data-queue-action="rollback"]' ).prop( 'disabled', ! ( data.logOpen > 0 ) );
-
-		if ( data.last ) {
-			$( '[data-queue="last"]' )
-				.text( wps.l10n.queueLast
-					.replace( '%1$d', data.last.queueId )
-					.replace( '%2$d', data.last.replacements )
-					.replace( '%3$s', data.last.createdAt ) )
-				.show();
-		} else {
-			$( '[data-queue="last"]' ).hide();
-		}
-
-		if ( data.tablesReady ) {
-			$( '[data-queue="purge"]' ).prop( 'hidden', ! ( data.logTotal > 0 ) );
-		}
+		$( '[data-queue="refs-at"]' ).text( data.refs && data.refs.at ? fmt( L.refsAt, data.refs.at ) : L.refsNone );
 	}
 
 	function initQueue() {
@@ -541,194 +782,143 @@
 			return;
 		}
 
-		var $feedback = $( '[data-queue="feedback"]' );
-
-		function say( message, isError ) {
-			$feedback.text( message || '' )
-				.toggleClass( 'is-error', !! isError );
+		function queueRun( $btn, action, data, feedback ) {
+			run( $btn, action, data, feedback, function ( res ) {
+				renderQueue( res.progress );
+			} );
 		}
 
-		$card.on( 'click', '[data-queue-action="install"]', function () {
-			var $btn = $( this );
-			$btn.prop( 'disabled', true );
-
-			post( 'wp_image_webp_converter_queue_install', {}, function ( data ) {
-				$btn.prop( 'disabled', false );
-				say( data.message );
-				renderQueue( data.progress );
-			}, function ( msg ) {
-				$btn.prop( 'disabled', false );
-				say( msg, true );
-			} );
+		$( '[data-queue-action="install"]' ).on( 'click', function () {
+			queueRun( $( this ), 'wp_image_webp_converter_queue_install', {}, 'links' );
 		} );
 
-		$card.on( 'click', '[data-queue-action="enqueue"]', function () {
-			var $btn = $( this );
+		$( '[data-queue-action="enqueue"]' ).on( 'click', function () {
 			var opts = queueOptions();
 
-			if ( ! window.confirm( wps.l10n.queueConfirmEnqueue ) ) {
+			if ( ! window.confirm( L.queueConfirmEnqueue ) ) {
 				return;
 			}
 
-			$btn.prop( 'disabled', true );
-
-			post( 'wp_image_webp_converter_queue_enqueue', {
+			queueRun( $( this ), 'wp_image_webp_converter_queue_enqueue', {
 				dry_run: opts.dry_run ? '1' : '0',
 				restart: opts.restart ? '1' : '0',
 				include_revisions: opts.include_revisions ? '1' : '0'
-			}, function ( data ) {
-				$btn.prop( 'disabled', false );
-				say( data.message );
-				renderQueue( data.progress );
-			}, function ( msg ) {
-				$btn.prop( 'disabled', false );
-				say( msg, true );
-			} );
+			}, 'links' );
 		} );
 
-		$card.on( 'click', '[data-queue-action="process"]', function () {
-			var $btn = $( this );
+		$( '[data-queue-action="process"]' ).on( 'click', function () {
 			var opts = queueOptions();
 
-			if ( ! opts.dry_run && ! window.confirm( wps.l10n.queueConfirmProcess ) ) {
+			if ( ! opts.dry_run && ! window.confirm( L.queueConfirmProcess ) ) {
 				return;
 			}
 
-			$btn.prop( 'disabled', true );
-
-			post( 'wp_image_webp_converter_queue_process', {
-				dry_run: opts.dry_run ? '1' : '0'
-			}, function ( data ) {
-				$btn.prop( 'disabled', false );
-				say( data.message );
-				renderQueue( data.progress );
-			}, function ( msg ) {
-				$btn.prop( 'disabled', false );
-				say( msg, true );
-			} );
+			queueRun( $( this ), 'wp_image_webp_converter_queue_process', { dry_run: opts.dry_run ? '1' : '0' }, 'links' );
 		} );
 
-		$card.on( 'click', '[data-queue-action="rollback"]', function () {
+		$( '[data-queue-action="rollback"]' ).on( 'click', function () {
+			if ( ! window.confirm( L.queueConfirmRollback ) ) {
+				return;
+			}
+
+			queueRun( $( this ), 'wp_image_webp_converter_queue_rollback', {}, 'links' );
+		} );
+
+		// Deletes files from disk. Has its own simulation button: it does not depend on
+		// a checkbox that lives in another step.
+		$( '[data-queue-action="purge-originals"]' ).on( 'click', function () {
+			if ( ! window.confirm( L.queuePurgeOriginalsConfirm ) ) {
+				return;
+			}
+
+			queueRun( $( this ), 'wp_image_webp_converter_queue_purge_originals', { dry_run: '0' }, 'originals' );
+		} );
+
+		$( '[data-queue-action="purge-simulate"]' ).on( 'click', function () {
+			queueRun( $( this ), 'wp_image_webp_converter_queue_purge_originals', { dry_run: '1' }, 'originals' );
+		} );
+
+		// The history purge takes two clicks, and only the first one opens the second.
+		var $confirm = $( '[data-queue="purge"]' );
+
+		$( '[data-queue-action="purge-step-1"]' ).on( 'click', function () {
+			$confirm.prop( 'hidden', false ).find( '[data-queue-action="purge-step-2"]' ).prop( 'disabled', false );
+		} );
+
+		$( '[data-queue-action="purge-cancel"]' ).on( 'click', function () {
+			$confirm.prop( 'hidden', true );
+		} );
+
+		$( '[data-queue-action="purge-step-2"]' ).on( 'click', function () {
 			var $btn = $( this );
 
-			if ( ! window.confirm( wps.l10n.queueConfirmRollback ) ) {
+			if ( ! window.confirm( L.queuePurgeConfirm ) ) {
 				return;
 			}
 
-			$btn.prop( 'disabled', true );
-
-			post( 'wp_image_webp_converter_queue_rollback', {}, function ( data ) {
-				$btn.prop( 'disabled', false );
-				say( data.message );
-				renderQueue( data.progress );
-			}, function ( msg ) {
-				$btn.prop( 'disabled', false );
-				say( msg, true );
+			run( $btn, 'wp_image_webp_converter_queue_purge', { confirm: '1' }, 'history', function ( res ) {
+				$confirm.prop( 'hidden', true );
+				renderQueue( res.progress );
 			} );
 		} );
 
-		// Verified purge of originals. Distinct from the history purge below:
-		// that one destroys reversibility, this one deletes files from disk, and
-		// mixing the two in one confirmation dialog would make it impossible to
-		// warn about the consequence that actually applies.
-		$card.on( 'click', '[data-queue-action="purge-originals"]', function () {
-			var $btn = $( this );
-			var opts = queueOptions();
+		post( 'wp_image_webp_converter_queue_status', {}, renderQueue );
+	}
 
-			if ( ! opts.dry_run && ! window.confirm( wps.l10n.queuePurgeOriginalsConfirm ) ) {
+	/* ------------------------------------------------------------------ */
+	/* Activity                                                            */
+	/* ------------------------------------------------------------------ */
+
+	function initActivity() {
+		$( '[data-action="clear-log"]' ).on( 'click', function () {
+			if ( ! window.confirm( L.confirmClearLog ) ) {
 				return;
 			}
 
-			$btn.prop( 'disabled', true );
-
-			post( 'wp_image_webp_converter_queue_purge_originals', {
-				dry_run: opts.dry_run ? '1' : '0'
-			}, function ( data ) {
-				$btn.prop( 'disabled', false );
-				say( data.message );
-				$( '[data-queue="purge-feedback"]' ).text( data.message );
-				renderQueue( data.progress );
-			}, function ( msg ) {
-				$btn.prop( 'disabled', false );
-				say( msg, true );
-				$( '[data-queue="purge-feedback"]' ).text( msg );
+			post( 'wp_image_webp_converter_clear_history', {}, function ( data ) {
+				say( 'activity', data.message );
+				$( '[data-role="skips"]' ).prop( 'hidden', true );
+				refreshLog();
+			}, function ( message ) {
+				say( 'activity', message, true );
 			} );
 		} );
 
-		// Purge is the only irreversible action here, so it takes two clicks and
-		// states the consequence in words before the second one is even offered.
-		$card.on( 'click', '[data-queue-action="purge-step-1"]', function () {
-			$( '[data-queue="purge"]' ).prop( 'hidden', false )
-				.find( '[data-queue-action="purge-step-2"]' ).prop( 'disabled', false );
+		$( '[data-action="more-log"]' ).on( 'click', function () {
+			refreshLog( ( parseInt( $( this ).attr( 'data-page' ), 10 ) || 1 ) + 1 );
 		} );
 
-		$card.on( 'click', '[data-queue-action="purge-cancel"]', function () {
-			$( '[data-queue="purge"]' ).prop( 'hidden', true )
-				.find( '[data-queue-action="purge-step-2"]' ).prop( 'disabled', true );
-		} );
+		$( '[data-action="toggle-activity"]' ).on( 'change', function () {
+			var $box = $( this );
 
-		$card.on( 'click', '[data-queue-action="purge-step-2"]', function () {
-			var $btn = $( this );
+			$box.prop( 'disabled', true );
 
-			if ( ! window.confirm( wps.l10n.queuePurgeConfirm ) ) {
-				return;
-			}
-
-			$btn.prop( 'disabled', true );
-
-			post( 'wp_image_webp_converter_queue_purge', { confirm: '1' }, function ( data ) {
-				$btn.prop( 'disabled', true );
-				say( data.message );
-				$( '[data-queue="purge"]' ).prop( 'hidden', true );
-				renderQueue( data.progress );
-			}, function ( msg ) {
-				$btn.prop( 'disabled', false );
-				say( msg, true );
+			// The endpoint flips the stored value; the answer says what it is now.
+			post( 'wp_image_webp_converter_toggle_activity', {}, function ( data ) {
+				$box.prop( 'disabled', false ).prop( 'checked', !! data.activity_log );
+				say( 'activity', data.message );
+			}, function ( message ) {
+				$box.prop( 'disabled', false ).prop( 'checked', ! $box.prop( 'checked' ) );
+				say( 'activity', message, true );
 			} );
-		} );
-
-		post( 'wp_image_webp_converter_queue_status', {}, function ( data ) {
-			renderQueue( data );
 		} );
 	}
 
 	/* ------------------------------------------------------------------ */
-	/* Visibility + cross-tab guard                                        */
+	/* Visibility                                                          */
 	/* ------------------------------------------------------------------ */
 
 	function initVisibility() {
-		isActiveTab = ( navigator.userAgent.indexOf( 'Firefox' ) === -1 )
-			? document.hasFocus()
-			: ! document.hidden;
-
-		if ( ! tabIsActive() ) {
-			try {
-				window.localStorage.removeItem( CHANNEL );
-			} catch ( e ) {
-				// Ignore.
-			}
-		}
-
 		document.addEventListener( 'visibilitychange', function () {
-			isActiveTab = ! document.hidden;
-
-			if ( tabIsActive() ) {
+			if ( visible() ) {
 				// Resume immediately rather than waiting out the old timer.
 				refreshStatus( true );
+				pump();
 			} else {
 				stopPolling();
+				stopPump();
 			}
 		} );
-
-		// Best-effort single-writer hint. The server lock is the real guarantee;
-		// this only avoids two tabs talking over each other.
-		try {
-			if ( tabIsActive() ) {
-				window.localStorage.setItem( CHANNEL, String( Date.now() ) );
-			}
-		} catch ( e ) {
-			// Ignore.
-		}
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -737,9 +927,11 @@
 
 	$( function () {
 		initTabs();
-		initQuality();
-		initActions();
+		initSettings();
+		initConvert();
+		initLighten();
 		initQueue();
+		initActivity();
 		initVisibility();
 		refreshStatus( true );
 	} );

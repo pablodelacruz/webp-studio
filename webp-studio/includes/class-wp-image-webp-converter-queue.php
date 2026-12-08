@@ -569,7 +569,28 @@ class WP_Image_WebP_Converter_Queue {
         // Last, never first. The purge only runs once the scan says the reference
         // index is complete AND no rewrite row is still open, and both are only
         // true after the two calls above have had their turn.
-        $this->purge_verified( array( 'budget' => self::CRON_BUDGET * 0.1 ) );
+        //
+        // Only when the site chose to delete originals: "keep originals" must hold
+        // for the background job too. The manual button and command are explicit
+        // orders and still work. Nothing here re-arms the cron for purge work this
+        // tick skips: the working flag is cleared by the scan and the rewrite above.
+        if ( $this->cron_purge_enabled() ) {
+            $this->purge_verified( array( 'budget' => self::CRON_BUDGET * 0.1 ) );
+        }
+    }
+
+    /**
+     * Whether the background job may delete originals ("Eliminar después de convertir").
+     *
+     * @return bool
+     */
+    public function cron_purge_enabled() {
+        $options = get_option( WP_Image_WebP_Converter::OPTION_NAME, null );
+        $options = is_array( $options )
+            ? array_merge( WP_Image_WebP_Converter::default_options(), $options )
+            : WP_Image_WebP_Converter::default_options();
+
+        return ! empty( $options['delete_original'] );
     }
 
     /* ------------------------------------------------------------------ */

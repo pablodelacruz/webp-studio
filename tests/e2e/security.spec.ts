@@ -3,6 +3,7 @@ import { expect, test } from '@playwright/test';
 import {
   AJAX_ACTIONS,
   LABELS,
+  LIGHTEN_ACTIONS,
   SETTINGS_PATH,
   ajaxPost,
   editorCredentials,
@@ -110,6 +111,29 @@ test.describe('capability gate', () => {
     ]) {
       const result = await ajaxPost(page, action, { _placeholder: '1' });
       expectAjaxDenied(result, `${action} must not run for a subscriber`);
+    }
+  });
+});
+
+test.describe('lightening endpoints', () => {
+  test('a subscriber cannot reach any lightening endpoint', async ({ page }) => {
+    await login(page, subscriberCredentials());
+
+    for (const action of LIGHTEN_ACTIONS) {
+      const result = await ajaxPost(page, action, { confirm: '1' });
+      expectAjaxDenied(result, `${action} must not run for a subscriber`);
+    }
+  });
+
+  test('an administrator without a nonce is refused on every lightening endpoint', async ({ page }) => {
+    await loginAsAdmin(page);
+
+    for (const action of LIGHTEN_ACTIONS) {
+      const missing = await ajaxPost(page, action, { confirm: '1' });
+      expectAjaxDenied(missing, `${action} with no nonce must be refused`);
+
+      const forged = await ajaxPost(page, action, { confirm: '1' }, 'deadbeefdeadbeef');
+      expectAjaxDenied(forged, `${action} with a forged nonce must be refused`);
     }
   });
 });

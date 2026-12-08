@@ -29,6 +29,7 @@ export const LABELS = {
   enabledCheckbox: 'Conversión automática',
   qualitySlider: 'Calidad WebP',
   qualityNumber: 'Calidad WebP, valor numérico',
+  maxSize: 'Tamaño máximo (px)',
   originalsKeep: 'Conservar originales',
   originalsDelete: 'Eliminar después de convertir',
 } as const;
@@ -39,8 +40,14 @@ export const AJAX_ACTIONS = {
   runBatch: 'wp_image_webp_converter_run_batch',
   preview: 'wp_image_webp_converter_preview',
   getHistory: 'wp_image_webp_converter_get_history',
-  toggleActivity: 'wp_image_webp_converter_toggle_activity_log',
+  toggleActivity: 'wp_image_webp_converter_toggle_activity',
   queueStatus: 'wp_image_webp_converter_queue_status',
+  lightenStatus: 'wp_image_webp_converter_lighten_status',
+  lightenStart: 'wp_image_webp_converter_lighten_start',
+  lightenStop: 'wp_image_webp_converter_lighten_stop',
+  lightenBatch: 'wp_image_webp_converter_lighten_batch',
+  lightenRestore: 'wp_image_webp_converter_lighten_restore',
+  lightenPurge: 'wp_image_webp_converter_lighten_purge',
 } as const;
 
 export interface Credentials {
@@ -121,8 +128,18 @@ export async function login(page: Page, creds: Credentials, redirectTo = '/wp-ad
 
   // wp-login.php shows a "cookies blocked" notice in some headless configurations; the
   // form is still submitted, so this is informational only.
-  await page.locator('#user_login').fill(creds.user);
-  await page.locator('#user_pass').fill(creds.password);
+  // wp-login.php runs wp_attempt_focus() shortly after load, which focuses and selects
+  // #user_login and can swallow typing done before it. Wait for it, then fill and
+  // verify both fields, retrying the fill if the page rewrote either of them.
+  const userField = page.locator('#user_login');
+  const passField = page.locator('#user_pass');
+  await expect(userField).toBeFocused();
+  await expect(async () => {
+    await userField.fill(creds.user);
+    await passField.fill(creds.password);
+    await expect(userField).toHaveValue(creds.user);
+    await expect(passField).toHaveValue(creds.password);
+  }).toPass({ timeout: 10_000 });
   await Promise.all([
     page.waitForURL((url) => !url.pathname.endsWith(LOGIN_PATH), { timeout: 30_000 }),
     page.locator('#wp-submit').click(),
@@ -192,6 +209,16 @@ export function wpCli(args: string[]): string | null {
     return null;
   }
 }
+
+/** The six lightening endpoints: none may answer without a nonce or without manage_options. */
+export const LIGHTEN_ACTIONS = [
+  AJAX_ACTIONS.lightenStatus,
+  AJAX_ACTIONS.lightenStart,
+  AJAX_ACTIONS.lightenStop,
+  AJAX_ACTIONS.lightenBatch,
+  AJAX_ACTIONS.lightenRestore,
+  AJAX_ACTIONS.lightenPurge,
+];
 
 /** Creates (or updates) a user with the given role. Returns false if wp-cli is missing. */
 export function ensureUser(login: string, password: string, role: string, email: string): boolean {

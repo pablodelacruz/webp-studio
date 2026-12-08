@@ -19,7 +19,7 @@
 #   ./release.sh --version 2.2.0     fija la versión a mano
 #   ./release.sh --check             solo verifica, no genera nada
 #   ./release.sh --with-tests        incluye los tests en el paquete
-#   ./release.sh --notes "texto"     agrega una línea al changelog de esta versión
+#   ./release.sh --notes "texto"     agrega una línea a CHANGELOG.md y a readme.txt (solo esta versión)
 
 set -euo pipefail
 
@@ -27,6 +27,7 @@ PROJECT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 SRC="${PROJECT_DIR}/webp-studio"
 MAIN="${SRC}/webp-studio.php"
 README="${SRC}/readme.txt"
+CHANGELOG="${PROJECT_DIR}/CHANGELOG.md"
 CONTAINER="wpimgplugin-wordpress-1"
 SERVICE="wordpress"
 
@@ -56,7 +57,7 @@ while [ $# -gt 0 ]; do
     --check)      MODE="check"; shift ;;
     --with-tests) WITH_TESTS="--with-tests"; shift ;;
     -h|--help)
-      sed -n '3,25p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '3,22p' "$0" | sed 's/^# \{0,1\}//'
       exit 0 ;;
     *) echo "Opción desconocida: $1" >&2; exit 2 ;;
   esac
@@ -143,26 +144,32 @@ else
   else
     sed -i "s/^ \* Version:[[:space:]]*.*/ * Version:           ${NEW_VERSION}/" "$MAIN"
     sed -i "s/^Stable tag:.*/Stable tag: ${NEW_VERSION}/" "$README"
-    cp "$README" "${PROJECT_DIR}/readme.txt"
     say "  ${CUR}  ->  ${NEW_VERSION}"
   fi
 
   # Encabezado de changelog, para que quede ordenada al revés como en wordpress.org.
   if [ -n "$NOTES" ] && [ "$NEW_VERSION" != "$CUR" ]; then
-    python3 - "$README" "$NEW_VERSION" "$NOTES" <<'PY'
-import sys
-path, version, note = sys.argv[1], sys.argv[2], sys.argv[3]
-text = open(path, encoding='utf-8').read()
+    python3 - "$README" "$CHANGELOG" "$NEW_VERSION" "$NOTES" <<'PY'
+import sys, re, datetime
+readme, changelog, version, note = sys.argv[1:5]
+text = open(readme, encoding='utf-8').read()
+log = open(changelog, encoding='utf-8').read()
 marker = '== Changelog ==\n'
-if marker in text:
-    head, _, tail = text.partition(marker)
-    text = head + marker + '\n= %s =\n* %s\n' % (version, note) + tail
-    open(path, 'w', encoding='utf-8').write(text)
-else:
-    text += '\n\n== Changelog ==\n\n= %s =\n* %s\n' % (version, note)
-    open(path, 'w', encoding='utf-8').write(text)
+if marker not in text:
+    sys.exit('%s no tiene la sección "== Changelog ==". No se escribió nada.' % readme)
+# readme.txt: solo la entrada nueva; se conserva el enlace y lo que venga después.
+head, _, tail = text.partition(marker)
+nxt = re.search(r'^== ', tail, re.M)
+sect, rest = (tail[:nxt.start()], tail[nxt.start():]) if nxt else (tail, '')
+link = re.search(r'^.*CHANGELOG\.md.*$', sect, re.M)
+text = head + marker + '\n= %s =\n* %s\n\n' % (version, note) + (sect[link.start():] if link else '') + rest
+# CHANGELOG.md: antes del primer "## " (o al final si no hay).
+entry = '## %s - %s\n\n- %s\n\n' % (version, datetime.date.today().isoformat(), note)
+m = re.search(r'^## ', log, re.M)
+log = log[:m.start()] + entry + log[m.start():] if m else log.rstrip('\n') + '\n\n' + entry.rstrip('\n') + '\n'
+open(readme, 'w', encoding='utf-8').write(text)
+open(changelog, 'w', encoding='utf-8').write(log)
 PY
-    cp "$README" "${PROJECT_DIR}/readme.txt"
     say "  changelog: ${NOTES}"
   fi
 fi
@@ -183,6 +190,8 @@ webp-studio/readme.txt
 webp-studio/uninstall.php
 webp-studio/includes/class-wp-image-webp-converter-admin.php
 webp-studio/includes/class-wp-image-webp-converter-queue.php
+webp-studio/includes/class-wp-image-webp-converter-cli.php
+webp-studio/includes/class-wp-image-webp-converter-lighten.php
 webp-studio/assets/css/webp-studio-admin.css
 webp-studio/assets/js/webp-studio-admin.js"
 
@@ -199,7 +208,7 @@ if [ -n "$missing" ]; then
   printf '%s' "$missing" | sed 's/^/    /'
   fail "Paquete incompleto."
 fi
-say "  7 archivos obligatorios presentes"
+say "  archivos obligatorios presentes"
 
 # Lo que no tiene que estar.
 junk=$( printf '%s' "$contents" | grep -E '\.env|\.DS_Store|\.git/|node_modules|composer\.(json|lock)|\.zip$' || true )

@@ -91,21 +91,20 @@ jobs:
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
-          # Notas desde el changelog que mantiene release.sh en readme.txt. Si la
+          # Notas desde el CHANGELOG.md que mantiene release.sh. Si la
           # versión no tiene sección todavía, cae a notas autogeneradas en vez de
           # publicar un release vacío.
           notes="$(awk -v v="${version}" '
-            $0 ~ "^= " v " =" { grab=1; next }
-            grab && /^= [0-9]/ { exit }
-            grab && /^== / { exit }
+            grab && /^## / { exit }
+            index($0, "## " v) == 1 && (length($0) == length("## " v) || substr($0, length("## " v) + 1, 3) == " - ") { grab=1; next }
             grab && NF { print }
-          ' webp-studio/readme.txt)"
+          ' CHANGELOG.md)"
 
           if [ -n "${notes}" ]; then
             printf '%s\n' "${notes}" > release-notes.md
             echo "notes=release-notes.md" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::readme.txt no tiene sección para ${version}; se usarán notas generadas por GitHub"
+            echo "::warning::CHANGELOG.md no tiene sección para ${version}; se usarán notas generadas por GitHub"
             echo "notes=" >> "$GITHUB_OUTPUT"
           fi
 

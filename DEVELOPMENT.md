@@ -138,7 +138,8 @@ avisar con un error claro.
 **El análisis va antes que el empaquetado, a propósito.** Publicar un artefacto que no
 pasó el análisis sería peor que no publicar.
 
-**Las notas salen de tu changelog** en `webp-studio/readme.txt`, y solo caen a notas
+**Las notas salen de `CHANGELOG.md`**, que guarda el historial completo. `release.sh --notes`
+escribe ahí y deja en `webp-studio/readme.txt` solo la versión actual. Solo caen a notas
 autogeneradas si esa versión todavía no tiene sección.
 
 Podés ver el resultado en la pestaña Actions del repo.
