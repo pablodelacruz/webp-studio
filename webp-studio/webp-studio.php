@@ -1,12 +1,12 @@
 <?php
 /**
  * Plugin Name:       WebP Studio
- * Plugin URI:        https://example.com/webp-studio
+ * Plugin URI:        https://github.com/pablodelacruz/webp-studio
  * Description:       Convierte automáticamente JPEG, PNG y GIF a WebP y elimina el original, haciendo que WordPress sirva únicamente WebP. La conversión de imágenes existentes se ejecuta en segundo plano mediante WP-Cron.
  * Version:           2.2.0
  * Requires at least: 5.0
  * Requires PHP:      7.0
- * Author:            Assistant
+ * Author:            pablodelacruz
  * License:           GPL2
  * License URI:       https://www.gnu.org/licenses/gpl-2.0.html
  * Text Domain:       webp-studio
