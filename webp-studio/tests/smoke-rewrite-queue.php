@@ -2,10 +2,10 @@
 /**
  * Smoke test for the URL rewrite queue.
  *
- * Reproduces the real bug end to end: a JPEG is uploaded, the converter replaces
- * it with WebP and deletes the original, and everything already stored inside
- * the post is left pointing at a file that no longer exists. The queue then has
- * to put those references back in order without touching anything else.
+ * Reproduces the real flow end to end: a JPEG is uploaded and the converter replaces
+ * it with WebP, while everything already stored inside the post still says .jpg.
+ * The queue then has to put those references back in order without touching
+ * anything else.
  *
  * Run with:
  *   wp eval-file wp-content/plugins/webp-studio/tests/smoke-rewrite-queue.php
@@ -180,7 +180,7 @@ smoke_check(
     substr_count( $stored, $jpg_url ) . ' occurrences (expected ' . $expected_refs . ')'
 );
 
-echo "\n== Convert (the original is deleted) ==\n";
+echo "\n== Convert (the original is kept pending a verified purge) ==\n";
 
 $method = new ReflectionMethod( $plugin, 'convert_attachment' );
 $method->setAccessible( true );
@@ -194,14 +194,15 @@ $webp_relative = get_post_meta( $created_att, '_wp_attached_file', true );
 $webp_url      = trailingslashit( $uploads['baseurl'] ) . $webp_relative;
 
 smoke_check( 'attachment converted to WebP', 'image/webp' === get_post_mime_type( $created_att ), $webp_relative );
-smoke_check( 'original JPEG deleted from disk', ! file_exists( $source ) );
+// The purge is deferred: nothing proved the content stopped using the file, so it stays.
+smoke_check( 'original JPEG kept for the verified purge', file_exists( $source ) );
 smoke_check( 'WebP exists on disk', file_exists( trailingslashit( $uploads['basedir'] ) . $webp_relative ) );
 
-// This is the actual defect: the file the content points at is gone.
+// The URL in the body still points at a file that exists, so nothing is broken yet.
 smoke_check(
-    'DEFECT REPRODUCED: content URL is now a 404',
-    ! file_exists( trailingslashit( $uploads['basedir'] ) . '2026/10/' . $name . '.jpg' ),
-    'body still says .jpg, file is gone'
+    'content URL still resolves until it is rewritten',
+    file_exists( trailingslashit( $uploads['basedir'] ) . '2026/10/' . $name . '.jpg' ),
+    'body says .jpg, file is kept'
 );
 
 echo "\n== Dry run reports without writing ==\n";

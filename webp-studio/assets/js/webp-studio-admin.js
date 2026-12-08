@@ -8,7 +8,6 @@
  * - Tab navigation (roving tabindex, arrow keys, ARIA tablist pattern).
  * - Live job status polling with backoff, pause when the tab is hidden.
  * - Quality slider, number field and presets kept in sync, with debounced preview.
- * - Orphan review, two-step delete.
  * - Log rendering and clearing.
  *
  * All server data arrives through the endpoints; nothing here invents state.
@@ -417,64 +416,6 @@
 			} );
 		} );
 
-		// Orphan review: always a dry run first.
-		$( '[data-action="review-orphans"]' ).on( 'click', function () {
-			var $btn = $( this );
-			$btn.prop( 'disabled', true );
-
-			post( 'wp_image_webp_converter_cleanup_orphans', { dry_run: '1' }, function ( data ) {
-				$btn.prop( 'disabled', false );
-
-				var $panel = $( '[data-panel="orphans"]' );
-				var $result = $( '[data-orphans="result"]' );
-				var $list = $( '[data-orphans="list"]' ).empty();
-				var $confirm = $( '[data-action="delete-orphans"]' );
-
-				$result.text( data.message );
-
-				if ( ! data.removed ) {
-					$panel.hide();
-					return;
-				}
-
-				$.each( data.files || [], function ( i, file ) {
-					$list.append( $( '<li></li>' ).text( file ) );
-				} );
-
-				$panel.show();
-				$confirm.prop( 'disabled', false );
-			}, function ( msg ) {
-				$btn.prop( 'disabled', false );
-				$( '[data-orphans="result"]' ).text( msg );
-			} );
-		} );
-
-		$( '[data-action="cancel-orphans"]' ).on( 'click', function () {
-			$( '[data-panel="orphans"]' ).hide();
-			$( '[data-action="delete-orphans"]' ).prop( 'disabled', true );
-		} );
-
-		$( '[data-action="delete-orphans"]' ).on( 'click', function () {
-			var $btn = $( this );
-
-			if ( ! window.confirm( wps.l10n.confirmDeleteOrphans ) ) {
-				return;
-			}
-
-			$btn.prop( 'disabled', true );
-
-			// Re-validated server side: the candidate list is recomputed before
-			// anything is removed, so a file that changed in between survives.
-			post( 'wp_image_webp_converter_cleanup_orphans', {}, function ( data ) {
-				$( '[data-panel="orphans"]' ).hide();
-				$( '[data-orphans="result"]' ).text( data.message );
-				refreshStatus( true );
-			}, function ( msg ) {
-				$btn.prop( 'disabled', false );
-				$( '[data-orphans="result"]' ).text( msg );
-			} );
-		} );
-
 		$( '[data-action="clear-log"]' ).on( 'click', function () {
 			if ( ! window.confirm( wps.l10n.confirmClearLog ) ) {
 				return;
@@ -497,11 +438,11 @@
 
 			post( 'wp_image_webp_converter_toggle_activity', {}, function ( data ) {
 				$btn.prop( 'disabled', false );
-				$( '[data-role="activity-state"]' ).text( data.enabled ? wps.l10n.enabled : wps.l10n.disabled );
+				$( '[data-role="activity-state"]' ).text( data.activity_log ? wps.l10n.enabled : wps.l10n.disabled );
 				$( '[data-role="activity-feedback"]' ).text( data.message );
-				$btn.toggleClass( 'wps-btn--primary', !! data.enabled );
-				$btn.attr( 'aria-pressed', data.enabled ? 'true' : 'false' );
-				$btn.text( data.enabled ? wps.l10n.disable : wps.l10n.enable );
+				$btn.toggleClass( 'wps-btn--primary', !! data.activity_log );
+				$btn.attr( 'aria-pressed', data.activity_log ? 'true' : 'false' );
+				$btn.text( data.activity_log ? wps.l10n.disable : wps.l10n.enable );
 			} );
 		} );
 
@@ -530,7 +471,7 @@
 		var $restart = $( '[data-queue-option="restart"]:checked' ).length > 0;
 		var $revisions = $( '[data-queue-option="include_revisions"]:checked' ).length > 0;
 
-		return { dry_run: dry, restart: $restart, include_revisions: $revisions };
+		return { dry_run: $dry, restart: $restart, include_revisions: $revisions };
 	}
 
 	function renderQueue( data ) {

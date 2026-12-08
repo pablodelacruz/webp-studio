@@ -4,7 +4,7 @@ Tags: images, webp, performance, optimization, media
 Requires at least: 5.0
 Tested up to: 7.1
 Requires PHP: 7.0
-Stable tag: 2.1.6
+Stable tag: 2.1.7
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -24,7 +24,7 @@ If conversion cannot complete, the original file and its thumbnails are left unt
 
 = How removing the original files works =
 
-This is the part worth reading before enabling "Eliminar imagen original después de convertir".
+This is the part worth reading before enabling "Eliminar después de convertir".
 
 WordPress stores image URLs **as literal text** inside `post_content`. An image pasted into a post keeps pointing at its original `.jpg` no matter what the attachment record says. So deleting that `.jpg` the moment it is converted produces a broken image in that post, and no amount of correct attachment metadata prevents it.
 
@@ -34,6 +34,8 @@ The plugin therefore **never deletes on the spot**. Removing an original takes f
 2. **Scan.** The plugin walks the content and records every upload path still referenced. URLs pointing at images hosted somewhere else are left alone; only paths that match a local attachment count.
 3. **Rewrite.** Content is repointed to the WebP version. Serialized values, such as page-builder and custom-field data, are unpacked and repacked rather than string-replaced, because a plain replace silently corrupts them.
 4. **Verify and remove.** Only now, and only with a complete and current index, are the unused originals deleted. Anything the index cannot vouch for is left in place and counted under "en espera".
+
+A file is only removed when it belongs to one attachment alone: if another attachment shares its name (`foto.jpg` next to `foto-800x600.jpg`, or `b.jpg` next to `b.png`) or its file, it is kept. After updating from an older version, press "Escanear y encolar" once: the index an older version built is not trusted, and nothing is removed until a new one is complete.
 
 If step 2 or 3 has not run, or the index is stale, the removal step reports why and removes nothing. An image that is converted but not yet removable is normal, not an error: it means the site still points at the old file somewhere.
 
@@ -45,12 +47,12 @@ The whole cycle is reversible up to the moment a file is removed. After that it 
 * Thumbnail metadata is correct on every new upload
 * Background conversion of existing images via WP-Cron, in small bounded batches
 * A site visitor or admin page load never performs bulk conversion work
-* Reference rewriting across posts, pages, revisions, custom fields and options, with a persistent queue
+* Reference rewriting across post content, options and (through WP-CLI, with an explicit allowlist) custom fields, with a persistent queue. Revisions are opt-in
 * Verified, deferred removal of previous-format files: nothing is deleted while content still points at it
 * Serialized data is rewritten safely instead of being corrupted by a string replace
 * Every change is recorded and individually reversible
 * Animated GIFs are left alone rather than silently flattened to a single frame
-* Settings page with quality control, truthful live statistics, and an orphan cleanup tool
+* Settings page with quality control, truthful live statistics and an activity log
 * Progress survives an interrupted run and resumes automatically
 * Optional support for rewriting post revisions, off by default
 
@@ -65,7 +67,7 @@ The whole cycle is reversible up to the moment a file is removed. After that it 
 
 = Does this plugin replace my original images? =
 
-Only when "Eliminar imagen original después de convertir" is enabled (the default), and then never immediately. The original is kept until the plugin can prove no content references it, and it can be removed from the settings page once the rewriting pass has run. Disable the option and both files are kept forever, which is the safest setting on a site where images are pasted into posts.
+Only when "Eliminar después de convertir" is enabled (the default), and then never immediately. The original is kept until the plugin can prove no content references it, and it can be removed from the settings page once the rewriting pass has run. Disable the option and both files are kept forever, which is the safest setting on a site where images are pasted into posts.
 
 = Why do converted images still show a pending count to remove? =
 
@@ -81,11 +83,11 @@ It repoints image URLs and changes nothing else. URLs belonging to images hosted
 
 = Does converting the existing library freeze the site? =
 
-No. Conversion runs in a separate background request via WP-Cron, a few images at a time. You can close the settings page and keep working; it picks up where it left off if it is interrupted. If your site has very little traffic, WP-Cron may fire less often, so the settings page also nudges the queue along while it is open.
+No. Conversion runs in a separate background request via WP-Cron, a few images at a time. You can close the settings page and keep working; it picks up where it left off if it is interrupted. If your site has very little traffic, WP-Cron may fire less often and the run advances more slowly.
 
 = Will this work with existing images? =
 
-Yes. Tick "Convertir imágenes existentes" and save. Progress and pending count are shown live on the settings page.
+Yes. Open the "Biblioteca" tab and press "Convertir N imágenes". Progress and pending count are shown live on the settings page.
 
 = Does the plugin support animated GIFs? =
 
@@ -107,9 +109,9 @@ Up to the point a file is removed, yes: every content change is recorded with it
 
 Serialized values, which is what page builders and custom fields store, are unpacked, edited and repacked rather than string-replaced. A plain replace would change the byte lengths embedded in the serialization and make the value unreadable. Fields outside an explicit allowlist are not rewritten at all, because a site with millions of analytics rows in postmeta cannot be scanned safely by guessing.
 
-= Why does my media library show thumbnails that are not listed in the attachment record? =
+= Can it delete a different image with a similar name? =
 
-Older versions could leave intermediate sizes behind after an interrupted conversion. Use the "Limpiar miniaturas huérfanas" button on the settings page to remove files no attachment references.
+No. Only files with the exact name of the converted image and its sizes are candidates, and only when no other attachment shares that name. `foto.jpg` never takes `foto-playa.jpg` or `foto-1.jpg` with it.
 
 == Screenshots ==
 
@@ -118,6 +120,9 @@ Older versions could leave intermediate sizes behind after an interrupted conver
 3. Example of WebP-only files in the uploads directory
 
 == Changelog ==
+
+= 2.1.7 =
+* Fixed: originals and images belonging to other attachments could be deleted, images sharing a name could overwrite each other, and undo could discard later edits. Nothing is deleted after upgrading until you run a new scan. The orphan cleanup tool was removed.
 
 = 2.1.6 =
 * Suite de Playwright sobre la UI del admin y sus propiedades de seguridad; el release ahora se publica solo si esa suite pasa. Sin esperas por reloj: cada prueba espera una condicion observable.

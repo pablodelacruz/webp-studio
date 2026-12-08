@@ -271,8 +271,8 @@ class WP_Image_WebP_Converter_CLI extends WP_Image_WebP_Converter_CLI_Base {
 
         if ( ! empty( $payload['skips'] ) ) {
             WP_CLI::log( __( 'Motivos de omisión de la última ejecución:', 'webp-studio' ) );
-            foreach ( (array) $payload['skips'] as $reason => $count ) {
-                WP_CLI::log( sprintf( '  - %s: %d', $reason, (int) $count ) );
+            foreach ( (array) $payload['skips'] as $reason => $skip ) {
+                WP_CLI::log( sprintf( '  - %s: %d', $reason, (int) $skip['count'] ) );
             }
         }
     }
@@ -480,64 +480,6 @@ class WP_Image_WebP_Converter_CLI extends WP_Image_WebP_Converter_CLI_Base {
 
         WP_CLI::success( __( 'Todo correcto: la instalación puede convertir y purgar.', 'webp-studio' ) );
     }
-
-    /**
-     * Deletes old-format uploads that no attachment references. Irreversible.
-     *
-     * ## OPTIONS
-     *
-     * [--dry-run]
-     * : Report what would be deleted and delete nothing.
-     *
-     * [--yes]
-     * : Answer yes to all prompts.
-     *
-     * ## EXAMPLES
-     *
-     *     wp webp-studio cleanup-orphans --dry-run
-     *     wp webp-studio cleanup-orphans --yes
-     *
-     * @subcommand cleanup-orphans
-     *
-     * @param array $args       Positional arguments.
-     * @param array $assoc_args Associative arguments.
-     */
-    public function cleanup_orphans( $args, $assoc_args ) {
-        $dry_run = $this->flag( $assoc_args, 'dry-run' );
-
-        if ( ! $dry_run ) {
-            WP_CLI::confirm(
-                __( 'Se eliminarán archivos huérfanos de la carpeta de subidas de forma permanente.', 'webp-studio' ),
-                $assoc_args
-            );
-        }
-
-        // dry_run is handed to the method rather than simulated here: the scan is
-        // what identifies the files, so a CLI-side simulation could only report
-        // files the method never looked at.
-        $result = $this->plugin->cleanup_orphans( $dry_run );
-
-        WP_CLI::success(
-            $dry_run
-                ? sprintf(
-                    /* translators: %d: number of files. */
-                    __( '%d archivos huérfanos serían eliminados. No se ha borrado nada.', 'webp-studio' ),
-                    (int) $result['removed']
-                )
-                : sprintf(
-                    /* translators: %d: number of files. */
-                    __( '%d archivos huérfanos eliminados.', 'webp-studio' ),
-                    (int) $result['removed']
-                )
-        );
-
-        if ( ! empty( $result['files'] ) ) {
-            WP_CLI::log( __( 'Muestra:', 'webp-studio' ) );
-            foreach ( (array) $result['files'] as $file ) {
-                WP_CLI::log( '  - ' . $file );
-            }
-        }
-    }
 }
 
 /**
@@ -653,6 +595,9 @@ class WP_Image_WebP_Converter_CLI_Config extends WP_Image_WebP_Converter_CLI_Bas
  * @package WebP_Studio
  */
 class WP_Image_WebP_Converter_CLI_Queue extends WP_Image_WebP_Converter_CLI_Base {
+    /** Seconds one command may work: CLI has no web server timeout to respect. */
+    const CLI_BUDGET = 20.0;
+
     /**
      * Creates or reconciles the queue tables.
      *
@@ -683,7 +628,7 @@ class WP_Image_WebP_Converter_CLI_Queue extends WP_Image_WebP_Converter_CLI_Base
      * [--budget=<seconds>]
      * : Time budget for this call.
      * ---
-     * default: 300
+     * default: 20
      * ---
      *
      * [--meta-keys=<keys>]
@@ -715,6 +660,7 @@ class WP_Image_WebP_Converter_CLI_Queue extends WP_Image_WebP_Converter_CLI_Base
                 // expresses "off" as --no-include-options.
                 'include_options'   => ! $this->flag( $assoc_args, 'no-include-options' ),
                 'restart'           => $this->flag( $assoc_args, 'restart' ),
+                'explicit'          => true,
             )
         );
 
@@ -751,7 +697,7 @@ class WP_Image_WebP_Converter_CLI_Queue extends WP_Image_WebP_Converter_CLI_Base
      * [--budget=<seconds>]
      * : Time budget for this call.
      * ---
-     * default: 300
+     * default: 20
      * ---
      *
      * @subcommand process
@@ -893,7 +839,7 @@ class WP_Image_WebP_Converter_CLI_Queue extends WP_Image_WebP_Converter_CLI_Base
      * [--budget=<seconds>]
      * : Time budget for this call.
      * ---
-     * default: 300
+     * default: 20
      * ---
      *
      * [--yes]
@@ -924,14 +870,14 @@ class WP_Image_WebP_Converter_CLI_Queue extends WP_Image_WebP_Converter_CLI_Base
         $message = $result['dry_run']
             ? sprintf(
                 /* translators: 1: attachments examined, 2: files that would go, 3: kept because referenced. */
-                __( 'Simulación: %1$d revisados, %2$d archivos se borrarían y %3$d se guardarían porque algo los sigue usando. No se ha escrito nada.', 'webp-studio' ),
+                __( 'Simulación: %1$d revisados, %2$d archivos se borrarían y %3$d se conservarían (siguen en uso, comparten archivo o les falta el WebP). No se ha escrito nada.', 'webp-studio' ),
                 (int) $result['scanned'],
                 (int) $result['files'],
                 (int) $result['waiting']
             )
             : sprintf(
                 /* translators: 1: attachments examined, 2: deleted, 3: kept because referenced. */
-                __( 'Verificados %1$d originales: %2$d eliminados y %3$d conservados porque algún contenido los sigue usando.', 'webp-studio' ),
+                __( 'Verificados %1$d originales: %2$d eliminados y %3$d conservados (siguen en uso, comparten archivo o les falta el WebP).', 'webp-studio' ),
                 (int) $result['scanned'],
                 (int) $result['purged'],
                 (int) $result['waiting']
@@ -974,6 +920,9 @@ class WP_Image_WebP_Converter_CLI_Queue extends WP_Image_WebP_Converter_CLI_Base
  * @package WebP_Studio
  */
 class WP_Image_WebP_Converter_CLI_Run extends WP_Image_WebP_Converter_CLI_Base {
+    /** Attachments converted per `run batch` call unless --limit is given. */
+    const CLI_BATCH_SIZE = 5;
+
     /**
      * Starts a background run over the whole library.
      *
@@ -1010,7 +959,7 @@ class WP_Image_WebP_Converter_CLI_Run extends WP_Image_WebP_Converter_CLI_Base {
      * [--limit=<n>]
      * : Maximum attachments to convert in this call.
      * ---
-     * default: 50
+     * default: 5
      * ---
      *
      * @subcommand batch

@@ -33,7 +33,7 @@ fi
 WITH_TESTS=0
 case "${1:-}" in
   --check)     ACTION=check ;;
-  --with-tests) WITH_TESTS=1 ;;
+  --with-tests) ACTION=build; WITH_TESTS=1 ;;
   "")          ACTION=build ;;
   *) echo "Opción desconocida: $1" >&2; exit 2 ;;
 esac

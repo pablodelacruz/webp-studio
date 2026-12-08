@@ -61,3 +61,5 @@ get-pip.py
 # odd/ holds AI-orchestration task-tracking documents (feature objectives, checklists,
 # commit receipts). They are process artifacts, not part of the plugin or its build.
 odd/
+# CodeGraph index, rebuilt locally.
+.codegraph/

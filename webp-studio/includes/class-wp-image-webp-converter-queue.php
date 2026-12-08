@@ -39,7 +39,8 @@
  *    lowest unfinished id. A process that dies mid-tick loses at most the rows
  *    of the page it was holding, and those are still pending.
  *
- * 7. LOCKED. A transient with a TTL, the same shape the converter batch uses.
+ * 7. LOCKED. WP_Upgrader::create_lock(): an atomic INSERT IGNORE on wp_options, with a
+ *    TTL, so two workers cannot both believe they hold it.
  *
  * 8. NEVER DELETE A FILE THAT SOMETHING STILL POINTS AT. Converting an
  *    attachment replaces the file on disk, and the stored text that referenced
@@ -84,10 +85,10 @@ class WP_Image_WebP_Converter_Queue {
      * Bumped whenever install_tables() changes. Drives the lazy upgrade check,
      * so an existing install gets its tables without touching the activation hook.
      */
-    const SCHEMA_VERSION = '2';
+    const SCHEMA_VERSION = '3';
 
     const CRON_HOOK      = 'wp_image_webp_converter_queue_batch';
-    const LOCK_TRANSIENT = 'wp_image_webp_converter_queue_lock';
+    const LOCK_NAME      = 'wp_image_webp_converter_queue_lock';
     const LOCK_TTL       = 300;
 
     /**
@@ -106,6 +107,18 @@ class WP_Image_WebP_Converter_Queue {
     const OPTION_ENQUEUED = 'wp_image_webp_converter_queue_enqueued';
     const OPTION_UPDATED = 'wp_image_webp_converter_queue_updated_at';
     const OPTION_REWRITTEN = 'wp_image_webp_converter_queue_replacements';
+
+    /** Where purge_verified() resumes. Not autoloaded: it is only read by the purge. */
+    const OPTION_PURGE_CURSOR = 'wp_image_webp_converter_queue_purge_cursor';
+
+    /**
+     * Version of the reference index logic, stored in the scan state.
+     *
+     * An index built by an older version looked at fewer places and understood fewer
+     * spellings of a path, so it cannot prove anything. refs_ready() requires this to
+     * match, and only a scan that starts from scratch sets it.
+     */
+    const REFS_VERSION = 2;
 
     const TASK_REWRITE = 'rewrite';
 
@@ -126,6 +139,16 @@ class WP_Image_WebP_Converter_Queue {
      * waiting on them and when it was last touched.
      */
     const META_PENDING_PURGE = '_wps_pending_purge';
+
+    /**
+     * Attachment meta holding the uploads-relative path the attachment had before it
+     * was converted.
+     *
+     * After conversion _wp_attached_file points at the .webp, and the old name is the
+     * only way to tell which image a stored URL meant when two sources share a base
+     * name (b.jpg and b.png). Kept on uninstall on purpose.
+     */
+    const META_SOURCE = '_wps_source_file';
 
     /**
      * Denormalised state of the above, kept as its own row purely so the screen
@@ -153,6 +176,8 @@ class WP_Image_WebP_Converter_Queue {
 
     /** Why a pending purge is still holding its files. */
     const PURGE_REASON_REFERENCED = 'still_referenced';
+    const PURGE_REASON_SHARED     = 'shared_file';
+    const PURGE_REASON_NO_WEBP    = 'webp_missing';
 
     /** How many times a row may fail for a transient reason before giving up. */
     const MAX_ATTEMPTS = 3;
@@ -235,6 +260,13 @@ class WP_Image_WebP_Converter_Queue {
     );
 
     /**
+     * Post types the reference collection never reads. Everything else is read, even
+     * the types that are never rewritten (blocks, templates, menus, attachments): a
+     * file they mention must not be deleted.
+     */
+    private static $refs_skipped_post_types = array( 'revision', 'oembed_cache', 'user_request' );
+
+    /**
      * Option name prefixes this plugin owns and must never scan.
      *
      * This one is not housekeeping, it is correctness. The activity history
@@ -279,6 +311,20 @@ class WP_Image_WebP_Converter_Queue {
         add_action( 'init', array( $this, 'maybe_reschedule_cron' ), 6 );
 
         add_action( self::CRON_HOOK, array( $this, 'run_cron_tick' ) );
+
+        // Keeps the reference index current between scans: a value saved after the
+        // scan passed it would otherwise look unreferenced. Every context, because a
+        // REST call or a cron job writes content just as an admin screen does.
+        add_action( 'save_post', array( $this, 'index_post' ), 10, 2 );
+        add_action( 'wp_insert_comment', array( $this, 'index_comment' ), 10, 2 );
+        add_action( 'edit_comment', array( $this, 'index_comment_edit' ), 10, 2 );
+        add_action( 'added_option', array( $this, 'index_option' ), 10, 2 );
+        add_action( 'updated_option', array( $this, 'index_option_update' ), 10, 3 );
+
+        foreach ( array( 'post', 'term', 'user' ) as $type ) {
+            add_action( "added_{$type}_meta", array( $this, 'index_meta' ), 10, 4 );
+            add_action( "updated_{$type}_meta", array( $this, 'index_meta' ), 10, 4 );
+        }
     }
 
     /* ------------------------------------------------------------------ */
@@ -368,6 +414,7 @@ class WP_Image_WebP_Converter_Queue {
   object_id bigint(20) unsigned NOT NULL,
   secondary varchar(191) NOT NULL default '',
   old_hash char(40) NOT NULL,
+  new_hash char(40) NOT NULL default '',
   old_value longtext NULL,
   replacements int(10) unsigned NOT NULL default 0,
   created_at datetime NOT NULL,
@@ -465,25 +512,29 @@ class WP_Image_WebP_Converter_Queue {
     }
 
     /**
-     * Takes the lock, or reports that somebody else holds it.
+     * Takes a lock, or reports that somebody else holds it.
      *
+     * Core's atomic lock, so two ticks starting in the same second cannot both win.
+     * The caller releases only what this returned true for.
+     *
+     * @param string $name Lock name.
      * @return bool True when the caller now owns the lock.
      */
-    private function acquire_lock() {
-        if ( get_transient( self::LOCK_TRANSIENT ) ) {
-            return false;
+    public function acquire_lock( $name = self::LOCK_NAME ) {
+        if ( ! class_exists( 'WP_Upgrader', false ) ) {
+            require_once ABSPATH . 'wp-admin/includes/class-wp-upgrader.php';
         }
 
-        set_transient( self::LOCK_TRANSIENT, time(), self::LOCK_TTL );
-
-        return true;
+        return (bool) WP_Upgrader::create_lock( $name, self::LOCK_TTL );
     }
 
     /**
-     * Releases the lock. Safe to call when it was never taken.
+     * Releases a lock this caller acquired.
+     *
+     * @param string $name Lock name.
      */
-    private function release_lock() {
-        delete_transient( self::LOCK_TRANSIENT );
+    public function release_lock( $name = self::LOCK_NAME ) {
+        WP_Upgrader::release_lock( $name );
     }
 
     /* ------------------------------------------------------------------ */
@@ -636,7 +687,17 @@ class WP_Image_WebP_Converter_Queue {
      * @return array
      */
     private function scan_state( array $args ) {
-        $fresh = ! empty( $args['restart'] );
+        $stored = get_option( self::OPTION_SCAN, array() );
+        $stored = is_array( $stored ) ? $stored : array();
+
+        // A scan always starts from scratch when there is nothing stored. An explicit
+        // one (a person pressing the button, not cron, not a dry run) also restarts
+        // when the stored scan is finished or was built by an older index version:
+        // otherwise the button would do nothing after an upgrade.
+        $fresh = ! empty( $args['restart'] ) || empty( $stored )
+            || ( ! empty( $args['explicit'] ) && empty( $args['dry_run'] )
+                && ( 'done' === ( isset( $stored['phase'] ) ? $stored['phase'] : '' )
+                    || self::REFS_VERSION !== ( isset( $stored['refs_version'] ) ? (int) $stored['refs_version'] : 0 ) ) );
 
         $meta_keys = array();
         if ( isset( $args['meta_keys'] ) && is_array( $args['meta_keys'] ) ) {
@@ -647,9 +708,6 @@ class WP_Image_WebP_Converter_Queue {
                 }
             }
         }
-
-        $stored = get_option( self::OPTION_SCAN, array() );
-        $stored = is_array( $stored ) ? $stored : array();
 
         $defaults = array(
             'phase'            => 'post',
@@ -665,6 +723,8 @@ class WP_Image_WebP_Converter_Queue {
             // Reference collection, below. Everything here exists so that a
             // deletion can be proven safe; see rule 8 at the top of this file.
             'refs_meta'        => 0,
+            'refs_step'        => 0,
+            'refs_version'     => 0,
             'refs_found'       => 0,
             'refs_complete'    => false,
             'refs_error'       => '',
@@ -682,6 +742,14 @@ class WP_Image_WebP_Converter_Queue {
             $state['continue'] = false;
             $state['restarted'] = true;
             $state['started_at'] = current_time( 'mysql' );
+
+            // The restarted scan follows what this caller asked for, not what the
+            // previous one happened to use: a stale 'options' => false would leave the
+            // options pass out forever.
+            $state['revisions']    = $defaults['revisions'];
+            $state['options']      = $defaults['options'];
+            $state['keys']         = $meta_keys ? $meta_keys : $state['keys'];
+            $state['refs_version'] = self::REFS_VERSION;
 
             // A restart invalidates the previous reference index. Marking it
             // incomplete is what makes the purge refuse to run in the window
@@ -732,6 +800,7 @@ class WP_Image_WebP_Converter_Queue {
      */
     private function invalidate_refs( array &$state ) {
         $state['refs_meta']     = 0;
+        $state['refs_step']     = 0;
         $state['refs_found']    = 0;
         $state['refs_complete'] = false;
         $state['refs_error']    = '';
@@ -740,6 +809,10 @@ class WP_Image_WebP_Converter_Queue {
         $state['refs_blocked']  = '';
 
         global $wpdb;
+
+        // Persisted first: if the request dies between the two statements, the stored
+        // state must already say "no proof" while the table is half emptied.
+        $this->save_scan_state( $state );
 
         $refs = $this->refs_table();
         // TRUNCATE does not accept placeholders and there is nothing to
@@ -803,6 +876,10 @@ class WP_Image_WebP_Converter_Queue {
             return false;
         }
 
+        if ( ! isset( $state['refs_version'] ) || self::REFS_VERSION !== (int) $state['refs_version'] ) {
+            return false;
+        }
+
         return ! empty( $state['refs_complete'] ) && ! empty( $state['refs_options'] );
     }
 
@@ -814,6 +891,10 @@ class WP_Image_WebP_Converter_Queue {
     public function refs_blocker() {
         $state = get_option( self::OPTION_SCAN, array() );
         $state = is_array( $state ) ? $state : array();
+
+        if ( ! isset( $state['refs_version'] ) || self::REFS_VERSION !== (int) $state['refs_version'] ) {
+            return 'content_changed';
+        }
 
         if ( ! empty( $state['refs_error'] ) ) {
             return (string) $state['refs_error'];
@@ -862,7 +943,10 @@ class WP_Image_WebP_Converter_Queue {
     private function scan_posts_page( array &$state, $deadline, array $args, array &$out, $queue, $task, $now ) {
         global $wpdb;
 
-        $types = self::$skipped_post_types;
+        // Read every type that can hold a path, rewrite only the ones in
+        // $skipped_post_types' complement: a reusable block or a template that
+        // mentions a file protects it just like a post does.
+        $types = self::$refs_skipped_post_types;
 
         if ( ! empty( $state['revisions'] ) ) {
             $types = array_values( array_diff( $types, array( 'revision' ) ) );
@@ -871,24 +955,23 @@ class WP_Image_WebP_Converter_Queue {
         $placeholders = implode( ',', array_fill( 0, count( $types ), '%s' ) );
         $like         = '%' . $wpdb->esc_like( $this->uploads_token() ) . '%';
 
-        // post_content travels with the id because this page is now the only
-        // place that reads it: the stems it mentions are exactly the set that
-        // must not be deleted, and a second query per post to recover a value
-        // already filtered by the LIKE above would double the scan for nothing.
+        // post_content and post_excerpt travel with the id because this page is the
+        // only place that reads them: the stems they mention are exactly the set that
+        // must not be deleted, and a second query per post would double the scan.
         //
         // phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- placeholders built above.
         $rows = $wpdb->get_results(
             $wpdb->prepare(
-                "SELECT ID, post_content FROM {$wpdb->posts}
+                "SELECT ID, post_type, post_content, post_excerpt FROM {$wpdb->posts}
                  WHERE ID > %d
                    AND post_type NOT IN ({$placeholders})
-                   AND post_content LIKE %s
+                   AND ( post_content LIKE %s OR post_excerpt LIKE %s )
                  ORDER BY ID ASC
                  LIMIT %d",
                 array_merge(
                     array( (int) $state['post'] ),
                     $types,
-                    array( $like, (int) self::SCAN_PAGE )
+                    array( $like, $like, (int) self::SCAN_PAGE )
                 )
             ),
             ARRAY_A
@@ -904,7 +987,7 @@ class WP_Image_WebP_Converter_Queue {
 
         if ( empty( $rows ) ) {
             $state['phase']    = empty( $state['keys'] ) ? 'option' : 'postmeta';
-            $state['continue'] = false;
+            $state['continue'] = true;
             $out['phases_done'][] = 'post';
 
             return;
@@ -920,19 +1003,25 @@ class WP_Image_WebP_Converter_Queue {
             $out['scanned']++;
 
             $out['refs'] += $this->collect_refs( $state, (string) $row['post_content'] );
+            $out['refs'] += $this->collect_refs( $state, (string) $row['post_excerpt'] );
 
-            $this->queue_item(
-                array(
-                    'task'        => $task,
-                    'object_type' => 'post',
-                    'object_id'   => $id,
-                    'secondary'   => '',
-                ),
-                $out,
-                $args,
-                $queue,
-                $now
-            );
+            $rewritable = ! in_array( $row['post_type'], self::$skipped_post_types, true )
+                && false !== strpos( (string) $row['post_content'], $this->uploads_token() );
+
+            if ( $rewritable ) {
+                $this->queue_item(
+                    array(
+                        'task'        => $task,
+                        'object_type' => 'post',
+                        'object_id'   => $id,
+                        'secondary'   => '',
+                    ),
+                    $out,
+                    $args,
+                    $queue,
+                    $now
+                );
+            }
 
             // Freed as the row is consumed: the next page of 200 posts would
             // otherwise add another full page of bodies on top of this one.
@@ -943,7 +1032,7 @@ class WP_Image_WebP_Converter_Queue {
             }
         }
 
-        $state['continue'] = count( $rows ) >= self::SCAN_PAGE;
+        $state['continue'] = true;
     }
 
     /**
@@ -962,7 +1051,7 @@ class WP_Image_WebP_Converter_Queue {
 
         if ( empty( $state['keys'] ) ) {
             $state['phase']    = 'option';
-            $state['continue'] = false;
+            $state['continue'] = true;
 
             return;
         }
@@ -991,7 +1080,7 @@ class WP_Image_WebP_Converter_Queue {
 
         if ( empty( $rows ) ) {
             $state['phase']    = $state['options'] ? 'option' : 'refs';
-            $state['continue'] = false;
+            $state['continue'] = true;
             $out['phases_done'][] = 'postmeta';
 
             return;
@@ -1035,7 +1124,7 @@ class WP_Image_WebP_Converter_Queue {
             }
         }
 
-        $state['continue'] = count( $rows ) >= self::SCAN_PAGE;
+        $state['continue'] = true;
     }
 
     /**
@@ -1093,7 +1182,7 @@ class WP_Image_WebP_Converter_Queue {
             // run at all; a scan that skipped options has not proved anything.
             $state['refs_options'] = ! empty( $state['options'] );
             $state['phase']        = 'refs';
-            $state['continue']     = false;
+            $state['continue']     = true;
             $out['phases_done'][]  = 'option';
 
             return;
@@ -1130,19 +1219,35 @@ class WP_Image_WebP_Converter_Queue {
             }
         }
 
-        $state['continue'] = count( $rows ) >= self::SCAN_PAGE;
+        $state['continue'] = true;
     }
 
     /**
-     * Walks wp_postmeta once, collecting only the stems it mentions.
+     * The tables the reference pass walks, in order: table, id column, value column.
      *
-     * This pass exists because the rewrite pass refuses to touch postmeta
-     * without an allowlist, and that refusal has to stop here. Rewriting an
-     * arbitrary custom field is unsafe: analytics rows, plugin state blobs and
-     * serialized payloads all live in the same table. READING them to learn
-     * which image stems they mention carries no such risk at all, and skipping
-     * it would mean the purge deletes a file that a custom field still points
-     * at. Failing to look is exactly the hole rule 8 exists to close.
+     * The rewrite pass refuses to touch postmeta without an allowlist, and that
+     * refusal has to stop there. Rewriting an arbitrary custom field is unsafe:
+     * analytics rows, plugin state blobs and serialized payloads all live in the
+     * same tables. READING them to learn which image stems they mention carries no
+     * such risk at all, and skipping it would mean the purge deletes a file that a
+     * custom field, a term, a user or a comment still points at. Failing to look is
+     * exactly the hole rule 8 exists to close.
+     *
+     * @return array
+     */
+    private function refs_targets() {
+        global $wpdb;
+
+        return array(
+            array( $wpdb->postmeta, 'meta_id', 'meta_value' ),
+            array( $wpdb->termmeta, 'meta_id', 'meta_value' ),
+            array( $wpdb->usermeta, 'umeta_id', 'meta_value' ),
+            array( $wpdb->comments, 'comment_ID', 'comment_content' ),
+        );
+    }
+
+    /**
+     * Walks one slice of the current reference table, collecting only the stems.
      *
      * Only the stem is kept. The value is read, reduced to a key and dropped.
      *
@@ -1154,15 +1259,22 @@ class WP_Image_WebP_Converter_Queue {
     private function scan_refs_meta_page( array &$state, $deadline, array $args, array &$out ) {
         global $wpdb;
 
+        $targets = $this->refs_targets();
+        $step    = min( (int) $state['refs_step'], count( $targets ) - 1 );
+
+        list( $table, $id_column, $value_column ) = $targets[ $step ];
+
         $like = '%' . $wpdb->esc_like( $this->uploads_token() ) . '%';
 
+        // Identifiers come from refs_targets(), never from input.
+        // phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
         $rows = $wpdb->get_results(
             $wpdb->prepare(
-                "SELECT meta_id, meta_value FROM {$wpdb->postmeta}
-                 WHERE meta_id > %d
-                   AND meta_value <> ''
-                   AND meta_value LIKE %s
-                 ORDER BY meta_id ASC
+                "SELECT {$id_column} AS row_id, {$value_column} AS row_value FROM {$table}
+                 WHERE {$id_column} > %d
+                   AND {$value_column} <> ''
+                   AND {$value_column} LIKE %s
+                 ORDER BY {$id_column} ASC
                  LIMIT %d",
                 (int) $state['refs_meta'],
                 $like,
@@ -1170,6 +1282,7 @@ class WP_Image_WebP_Converter_Queue {
             ),
             ARRAY_A
         );
+        // phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 
         if ( ! empty( $wpdb->last_error ) ) {
             $this->fail_refs( $state, 'db_error: ' . $wpdb->last_error );
@@ -1179,6 +1292,14 @@ class WP_Image_WebP_Converter_Queue {
         }
 
         if ( empty( $rows ) ) {
+            if ( $step < count( $targets ) - 1 ) {
+                $state['refs_step'] = $step + 1;
+                $state['refs_meta'] = 0;
+                $state['continue']  = true;
+
+                return;
+            }
+
             $state['phase']        = 'done';
             $state['continue']     = false;
             $out['phases_done'][]  = 'refs';
@@ -1193,22 +1314,22 @@ class WP_Image_WebP_Converter_Queue {
         }
 
         foreach ( $rows as $row ) {
-            $meta_id = (int) $row['meta_id'];
+            $row_id = (int) $row['row_id'];
 
-            if ( $meta_id > $state['refs_meta'] ) {
-                $state['refs_meta'] = $meta_id;
+            if ( $row_id > $state['refs_meta'] ) {
+                $state['refs_meta'] = $row_id;
             }
 
-            $out['refs'] += $this->collect_refs( $state, (string) $row['meta_value'] );
+            $out['refs'] += $this->collect_refs( $state, (string) $row['row_value'] );
 
-            $row['meta_value'] = '';
+            $row['row_value'] = '';
 
             if ( microtime( true ) >= $deadline ) {
                 return;
             }
         }
 
-        $state['continue'] = count( $rows ) >= self::REFS_SCAN_PAGE;
+        $state['continue'] = true;
     }
 
     /**
@@ -1223,19 +1344,52 @@ class WP_Image_WebP_Converter_Queue {
             return 0;
         }
 
-        $paths = $this->extract_paths( $value );
+        // The same value read in every spelling a path can be stored in. Collecting too
+        // much only keeps a file around; missing one deletes a live image.
+        $normalised = preg_replace( '#\\\\+/#', '/', $value );
+        $normalised = null === $normalised ? null : preg_replace_callback(
+            '/(?:\\\\u[0-9a-fA-F]{4})+/',
+            function ( $m ) {
+                $decoded = json_decode( '"' . $m[0] . '"' );
 
-        if ( empty( $paths ) ) {
+                return is_string( $decoded ) ? $decoded : $m[0];
+            },
+            $normalised
+        );
+
+        // A regex that hit its limit returns null; reading that as "no paths" would
+        // leave a live reference out of the index.
+        if ( null === $normalised ) {
+            $this->fail_refs( $state, 'regex_error' );
+
             return 0;
         }
 
+        $variants = array(
+            $value,
+            $normalised,
+            rawurldecode( $normalised ),
+            html_entity_decode( $normalised, ENT_QUOTES, 'UTF-8' ),
+            rawurldecode( html_entity_decode( $normalised, ENT_QUOTES, 'UTF-8' ) ),
+        );
+
         $stems = array();
 
-        foreach ( $paths as $path ) {
-            $stem = self::stem_of( substr( $path, strlen( $this->uploads_token() ) + 1 ) );
+        foreach ( array_unique( $variants ) as $variant ) {
+            $paths = $this->extract_paths( $variant, true );
 
-            if ( '' !== $stem ) {
-                $stems[ $stem ] = true;
+            if ( false === $paths ) {
+                $this->fail_refs( $state, 'regex_error' );
+
+                return 0;
+            }
+
+            foreach ( $paths as $path ) {
+                $stem = self::stem_of( substr( $path, strlen( $this->uploads_token() ) + 1 ) );
+
+                if ( '' !== $stem ) {
+                    $stems[ $stem ] = true;
+                }
             }
         }
 
@@ -1244,6 +1398,22 @@ class WP_Image_WebP_Converter_Queue {
         }
 
         return $this->store_refs( $state, array_keys( $stems ) );
+    }
+
+    /**
+     * The key a stem has in the reference table.
+     *
+     * One definition for the insert and for the lookup, so a long name is cut the
+     * same way on both sides. The column holds 191 characters, the longest index
+     * prefix utf8mb4 allows.
+     *
+     * @param string $stem Stem.
+     * @return string
+     */
+    private function ref_key( $stem ) {
+        $stem = (string) $stem;
+
+        return function_exists( 'mb_substr' ) ? mb_substr( $stem, 0, 191, 'UTF-8' ) : substr( $stem, 0, 191 );
     }
 
     /**
@@ -1260,11 +1430,7 @@ class WP_Image_WebP_Converter_Queue {
         $sent = 0;
 
         foreach ( $stems as $stem ) {
-            // The column is the primary key and stops at 191 characters, the
-            // longest index prefix utf8mb4 allows. A path longer than that is
-            // truncated by WordPress itself on upload, so anything longer here
-            // belongs to no file we could delete anyway.
-            $stem = substr( (string) $stem, 0, 191 );
+            $stem = $this->ref_key( $stem );
 
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
             $written = $wpdb->query(
@@ -1285,6 +1451,115 @@ class WP_Image_WebP_Converter_Queue {
         }
 
         return $sent;
+    }
+
+    /**
+     * Adds the stems of a saved post to the index.
+     *
+     * @param int     $post_id Post id.
+     * @param WP_Post $post    Post.
+     */
+    public function index_post( $post_id, $post ) {
+        if ( ! $post instanceof WP_Post || in_array( $post->post_type, self::$refs_skipped_post_types, true ) ) {
+            return;
+        }
+
+        $this->index_value( $post->post_content );
+        $this->index_value( $post->post_excerpt );
+    }
+
+    /**
+     * Adds the stems of a new or edited comment to the index.
+     *
+     * @param int                   $comment_id Comment id.
+     * @param WP_Comment|array|null $comment    Comment, the data of an edit, or null when
+     *                                          the hook passes only the id (before WP 5.5).
+     */
+    public function index_comment( $comment_id, $comment = null ) {
+        if ( null === $comment ) {
+            $comment = get_comment( $comment_id );
+        }
+
+        $this->index_value( is_array( $comment ) ? ( $comment['comment_content'] ?? '' ) : ( isset( $comment->comment_content ) ? $comment->comment_content : '' ) );
+    }
+
+    /**
+     * Adds the stems of a post, term or user meta value to the index.
+     *
+     * @param int    $meta_id    Meta id.
+     * @param int    $object_id  Object id.
+     * @param string $meta_key   Meta key.
+     * @param mixed  $meta_value Value.
+     */
+    public function index_meta( $meta_id, $object_id, $meta_key, $meta_value ) {
+        // The plugin's own bookkeeping names files without being a reference to them.
+        if ( 0 === strpos( (string) $meta_key, '_wps_' ) || '_wp_image_webp_converted' === $meta_key ) {
+            return;
+        }
+
+        $this->index_value( $meta_value );
+    }
+
+    /**
+     * Adds the stems of a new option to the index.
+     *
+     * @param string $option Option name.
+     * @param mixed  $value  Value.
+     */
+    public function index_option( $option, $value ) {
+        if ( 0 === strpos( (string) $option, self::OWN_OPTION_PREFIX )
+            || 0 === strpos( (string) $option, '_transient_' )
+            || 0 === strpos( (string) $option, '_site_transient_' ) ) {
+            return;
+        }
+
+        $this->index_value( $value );
+    }
+
+    /**
+     * Adds the stems of an updated option to the index.
+     *
+     * @param string $option    Option name.
+     * @param mixed  $old_value Previous value.
+     * @param mixed  $value     New value.
+     */
+    public function index_option_update( $option, $old_value, $value ) {
+        $this->index_option( $option, $value );
+    }
+
+    /**
+     * Adds the stems a value mentions to the index. Add only: a removed reference
+     * leaves its stem behind until the next scan, which keeps a file, never loses one.
+     *
+     * @param mixed $value Stored value; non-strings are serialized first.
+     */
+    private function index_value( $value ) {
+        if ( is_array( $value ) || is_object( $value ) ) {
+            $value = maybe_serialize( $value );
+        }
+
+        // strpos first: this runs on every save on the site.
+        if ( ! is_string( $value ) || '' === $value || false === strpos( $value, $this->uploads_token() ) ) {
+            return;
+        }
+
+        // No tables yet means no scan has ever run, and nothing could be deleted.
+        if ( '' === (string) get_option( self::OPTION_SCHEMA, '' ) ) {
+            return;
+        }
+
+        $state = $this->current_scan_state();
+
+        if ( ! empty( $state['refs_error'] ) ) {
+            return;
+        }
+
+        $this->collect_refs( $state, $value );
+
+        // A write that did not land means the index may miss a reference.
+        if ( ! empty( $state['refs_error'] ) ) {
+            update_option( self::OPTION_SCAN, $state, false );
+        }
     }
 
     /**
@@ -1442,6 +1717,10 @@ class WP_Image_WebP_Converter_Queue {
             return $out;
         }
 
+        // After a zip upgrade cron can run before admin_init, and the log table needs
+        // its new column before the first row is written.
+        $this->maybe_install();
+
         if ( ! $this->tables_exist() ) {
             $this->install_tables();
             if ( ! $this->tables_exist() ) {
@@ -1456,9 +1735,13 @@ class WP_Image_WebP_Converter_Queue {
         }
 
         $started = microtime( true );
+        $dry_run = ! empty( $args['dry_run'] );
 
         try {
-            $this->requeue_stale();
+            // A dry run changes nothing, including the bookkeeping around the rows.
+            if ( ! $dry_run ) {
+                $this->requeue_stale();
+            }
 
             $budget = isset( $args['budget'] ) ? (float) $args['budget'] : self::AJAX_BUDGET;
             if ( $budget <= 0 ) {
@@ -1470,7 +1753,9 @@ class WP_Image_WebP_Converter_Queue {
 
             if ( $cursor <= 0 ) {
                 $out['reason'] = 'empty';
-                update_option( self::OPTION_CURSOR, 0, false );
+                if ( ! $dry_run ) {
+                    update_option( self::OPTION_CURSOR, 0, false );
+                }
 
                 return $out;
             }
@@ -1529,7 +1814,9 @@ class WP_Image_WebP_Converter_Queue {
                 // Persisted once per page rather than once per row. Losing the
                 // last page to a crash costs nothing: those rows are still
                 // pending, and rewriting an already rewritten value is a no-op.
-                update_option( self::OPTION_CURSOR, $cursor, false );
+                if ( ! $dry_run ) {
+                    update_option( self::OPTION_CURSOR, $cursor, false );
+                }
 
                 if ( $stop || count( $rows ) < self::FETCH_PAGE ) {
                     if ( ! $stop && 'empty' !== $out['reason'] ) {
@@ -1545,7 +1832,7 @@ class WP_Image_WebP_Converter_Queue {
 
             update_option( self::OPTION_UPDATED, current_time( 'mysql' ), false );
 
-            if ( ! empty( $out['rewritten'] ) ) {
+            if ( ! $dry_run && ! empty( $out['rewritten'] ) ) {
                 update_option(
                     self::OPTION_REWRITTEN,
                     (int) get_option( self::OPTION_REWRITTEN, 0 ) + (int) $out['replacements'],
@@ -1605,7 +1892,8 @@ class WP_Image_WebP_Converter_Queue {
         global $wpdb;
 
         $queue = $this->queue_table();
-        $cut   = gmdate( 'Y-m-d H:i:s', time() - self::LOCK_TTL );
+        // updated_at is site-local time, so the cut is too.
+        $cut   = gmdate( 'Y-m-d H:i:s', strtotime( current_time( 'mysql' ) ) - self::LOCK_TTL );
 
         return (int) $wpdb->query(
             $wpdb->prepare(
@@ -1765,6 +2053,7 @@ class WP_Image_WebP_Converter_Queue {
                 'object_id'    => $object_id,
                 'secondary'    => $secondary,
                 'old_hash'     => sha1( $value ),
+                'new_hash'     => sha1( (string) $result['value'] ),
                 'old_value'    => $value,
                 'replacements' => (int) $result['replacements'],
             )
@@ -1775,12 +2064,18 @@ class WP_Image_WebP_Converter_Queue {
             return;
         }
 
-        $written = $this->write_value( $object_type, $object_id, $secondary, (string) $result['value'] );
+        // Compare-and-set against the value that was read: if anything saved it in the
+        // meantime, this write would erase that edit.
+        $written = $this->write_value( $object_type, $object_id, $secondary, (string) $result['value'], $value );
 
-        if ( false === $written ) {
+        if ( ! $written ) {
             // Nothing changed, so nothing needs undoing. The log row goes with it.
             $wpdb->delete( $this->log_table(), array( 'id' => $log_id ), array( '%d' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
-            $this->fail( $id, 'write_failed', 'No se pudo escribir el nuevo valor.', $attempts, $out );
+            if ( false === $written ) {
+                $this->fail( $id, 'write_failed', 'No se pudo escribir el nuevo valor.', $attempts, $out );
+            } else {
+                $this->fail( $id, 'content_changed', 'El contenido cambió mientras se reescribía.', $attempts, $out );
+            }
             return;
         }
 
@@ -1991,37 +2286,41 @@ class WP_Image_WebP_Converter_Queue {
      * @param int    $object_id   Post id, meta post id, or option id.
      * @param string $secondary   meta_key or option_name.
      * @param string $value       New value.
+     * @param string|null $expected Value the row must still hold for the write to apply.
      * @return int|false Rows affected, or false on error.
      */
-    private function write_value( $object_type, $object_id, $secondary, $value ) {
+    private function write_value( $object_type, $object_id, $secondary, $value, $expected = null ) {
         global $wpdb;
 
         if ( 'post' === $object_type ) {
-            return $wpdb->update( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
-                $wpdb->posts,
-                array( 'post_content' => $value ),
-                array( 'ID' => (int) $object_id ),
-                array( '%s' ),
-                array( '%d' )
-            );
+            $table  = $wpdb->posts;
+            $column = 'post_content';
+            $where  = array( 'ID' => (int) $object_id );
+            $format = array( '%d' );
+        } elseif ( 'postmeta' === $object_type ) {
+            $table  = $wpdb->postmeta;
+            $column = 'meta_value';
+            $where  = array( 'post_id' => (int) $object_id, 'meta_key' => $secondary );
+            $format = array( '%d', '%s' );
+        } else {
+            $table  = $wpdb->options;
+            $column = 'option_value';
+            $where  = array( 'option_id' => (int) $object_id );
+            $format = array( '%d' );
         }
 
-        if ( 'postmeta' === $object_type ) {
-            return $wpdb->update( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
-                $wpdb->postmeta,
-                array( 'meta_value' => $value ),
-                array( 'post_id' => (int) $object_id, 'meta_key' => $secondary ),
-                array( '%s' ),
-                array( '%d', '%s' )
-            );
+        // 0 rows then means the value is no longer what the caller read.
+        if ( null !== $expected ) {
+            $where[ $column ] = (string) $expected;
+            $format[]         = '%s';
         }
 
         return $wpdb->update( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
-            $wpdb->options,
-            array( 'option_value' => $value ),
-            array( 'option_id' => (int) $object_id ),
+            $table,
+            array( $column => $value ),
+            $where,
             array( '%s' ),
-            array( '%d' )
+            $format
         );
     }
 
@@ -2058,7 +2357,7 @@ class WP_Image_WebP_Converter_Queue {
      * Inserts one history row.
      *
      * @param array $data Log columns.
-     * @return int|false Insert id, false on failure.
+     * @return int|false Id of the new row, false on failure.
      */
     private function write_log( array $data ) {
         global $wpdb;
@@ -2072,14 +2371,15 @@ class WP_Image_WebP_Converter_Queue {
                 'object_id'    => (int) $data['object_id'],
                 'secondary'    => (string) $data['secondary'],
                 'old_hash'     => (string) $data['old_hash'],
+                'new_hash'     => isset( $data['new_hash'] ) ? (string) $data['new_hash'] : '',
                 'old_value'    => (string) $data['old_value'],
                 'replacements' => (int) $data['replacements'],
                 'created_at'   => current_time( 'mysql' ),
             ),
-            array( '%d', '%s', '%s', '%d', '%s', '%s', '%s', '%d', '%s' )
+            array( '%d', '%s', '%s', '%d', '%s', '%s', '%s', '%s', '%d', '%s' )
         );
 
-        return $inserted ? (int) $inserted : false;
+        return $inserted ? (int) $wpdb->insert_id : false;
     }
 
     /* ------------------------------------------------------------------ */
@@ -2135,9 +2435,14 @@ class WP_Image_WebP_Converter_Queue {
      * full of it and the converter's own regex only ever matched ".jpe?g".
      *
      * @param string $value Stored value.
-     * @return array List of unique path substrings, in order of appearance.
+     * @param bool   $loose When true a comma, semicolon or pipe also ends a path, so
+     *                      a joined list yields every entry. Only the reference
+     *                      index uses it; the rewriter stays strict.
+     * @return array|false List of unique path substrings, in order of appearance. Loose
+     *                      mode returns false when the regex failed, so the index is not
+     *                      trusted; strict mode returns an empty list.
      */
-    private function extract_paths( $value ) {
+    private function extract_paths( $value, $loose = false ) {
         if ( ! is_string( $value ) || '' === $value ) {
             return array();
         }
@@ -2147,10 +2452,12 @@ class WP_Image_WebP_Converter_Queue {
         // Starts at the folder name, stops at anything that cannot be part of a
         // URL path. The lookbehind stops "myuploads/photo.jpg" from being read as
         // an uploads path at all.
-        $pattern = '#(?<![A-Za-z0-9_-])' . $token . '/[^\s"\'<>\\\\()\[\]]+\.(?:jpe?g|png|gif)#i';
+        $pattern = '#(?<![A-Za-z0-9_-])' . $token . '/[^\s"\'<>\\\\()\[\]' . ( $loose ? ',;|' : '' ) . ']+\.(?:jpe?g|png|gif)#i';
 
-        if ( ! preg_match_all( $pattern, $value, $matches ) ) {
-            return array();
+        $count = preg_match_all( $pattern, $value, $matches );
+
+        if ( ! $count ) {
+            return ( false === $count && $loose ) ? false : array();
         }
 
         $found = array();
@@ -2222,14 +2529,17 @@ class WP_Image_WebP_Converter_Queue {
      *     not enough: if the file was never converted, rewriting the URL now
      *     would replace a working image with a 404.
      *
+     * Ownership is read from the name the attachment had BEFORE conversion
+     * (META_SOURCE), because after conversion b.jpg and b.png no longer share a
+     * name, and swapping the extension would send both to the same image.
+     *
      * @param array $paths Paths from extract_paths().
      * @return array Path => array(ok, reason, target, attachment_id).
      */
     private function lookup_attachments( array $paths ) {
         $verdicts = array();
-        $unknown  = array();
 
-        // Resolved candidates per path, so one query can answer many paths.
+        // Name parts per path, so one query can answer many paths.
         $wanted = array();
 
         foreach ( $paths as $path ) {
@@ -2240,7 +2550,7 @@ class WP_Image_WebP_Converter_Queue {
                 continue;
             }
 
-            $wanted[ $path ] = $this->relative_candidates( $path );
+            $wanted[ $path ] = $this->path_parts( $path );
         }
 
         if ( empty( $wanted ) ) {
@@ -2248,32 +2558,38 @@ class WP_Image_WebP_Converter_Queue {
         }
 
         // Everything the lookup has to ask about, flattened and de-duplicated.
-        $relatives = array();
-        foreach ( $wanted as $candidates ) {
-            foreach ( $candidates as $relative ) {
-                $relatives[ $relative ] = true;
+        $names = array();
+        foreach ( $wanted as $parts ) {
+            foreach ( array_merge( $parts['sources'], $parts['webps'] ) as $name ) {
+                $names[ $name ] = true;
             }
         }
 
-        $relatives = array_keys( $relatives );
-        $owners    = array();
+        // value => array( attachment id => true ), once per meta key.
+        $by_source = array();
+        $by_file   = array();
 
-        foreach ( array_chunk( $relatives, self::LOOKUP_CHUNK ) as $chunk ) {
-            foreach ( $this->query_owners( $chunk ) as $relative => $attachment_id ) {
-                $owners[ $relative ] = $attachment_id;
-            }
-        }
-
-        foreach ( $wanted as $path => $candidates ) {
-            $owner = 0;
-            foreach ( $candidates as $relative ) {
-                if ( isset( $owners[ $relative ] ) ) {
-                    $owner = $owners[ $relative ];
-                    break;
+        foreach ( array_chunk( array_keys( $names ), self::LOOKUP_CHUNK ) as $chunk ) {
+            foreach ( $this->query_owners( $chunk ) as $row ) {
+                if ( self::META_SOURCE === $row['meta_key'] ) {
+                    $by_source[ $row['meta_value'] ][ (int) $row['post_id'] ] = true;
+                } else {
+                    $by_file[ $row['meta_value'] ][ (int) $row['post_id'] ] = true;
                 }
             }
+        }
 
-            $verdict = $this->judge( $path, $owner );
+        // One query for the meta of every attachment the verdicts will read.
+        $ids = array();
+        foreach ( array_merge( $by_source, $by_file ) as $owners ) {
+            $ids = array_merge( $ids, array_keys( $owners ) );
+        }
+        if ( $ids ) {
+            update_meta_cache( 'post', array_unique( $ids ) );
+        }
+
+        foreach ( $wanted as $path => $parts ) {
+            $verdict = $this->judge( $path, $parts, $by_source, $by_file );
 
             $this->remember( $this->memo_key( $path ), $verdict );
             $verdicts[ $path ] = $verdict;
@@ -2283,58 +2599,58 @@ class WP_Image_WebP_Converter_Queue {
     }
 
     /**
-     * Candidate `_wp_attached_file` values for a path found in content.
+     * The names a path found in content can stand for.
      *
      * Intermediate sizes ("photo-150x150.jpg") are generated files that never
-     * appear in `_wp_attached_file`, so the parent name is tried as well. Any of
-     * the five supported extensions counts, because after conversion the record
-     * points at .webp and the old .jpg is no longer there to be found.
+     * appear in the attachment record, so the parent name is tried as well, and so is
+     * "<parent>-scaled", the file core makes of an oversized upload.
      *
      * @param string $path Path substring starting at the uploads folder.
-     * @return array Relative candidates, most specific first.
+     * @return array dir, suffix, sources (old-extension names) and webps (legacy names).
      */
-    private function relative_candidates( $path ) {
-        $token   = $this->uploads_token();
-        $offset  = strlen( $token ) + 1;
-        $relative = substr( $path, $offset );
+    private function path_parts( $path ) {
+        $relative = substr( $path, strlen( $this->uploads_token() ) + 1 );
+        $slash    = strrpos( $relative, '/' );
+        $dir      = ( false === $slash ) ? '' : substr( $relative, 0, $slash + 1 );
+        $base     = ( false === $slash ) ? $relative : substr( $relative, $slash + 1 );
 
-        if ( '' === $relative ) {
-            return array();
-        }
+        preg_match( '/\.(jpe?g|png|gif)$/i', $base, $ext );
 
-        $slash = strrpos( $relative, '/' );
-        $dir   = ( false === $slash ) ? '' : substr( $relative, 0, $slash + 1 );
-        $base  = ( false === $slash ) ? $relative : substr( $relative, $slash + 1 );
-
-        $stem = preg_replace( '/\.(jpe?g|png|gif)$/i', '', $base );
-
-        $names = array( $stem );
-
+        $stem   = preg_replace( '/\.(jpe?g|png|gif)$/i', '', $base );
         $parent = preg_replace( '/-\d+x\d+$/', '', $stem );
-        if ( $parent && $parent !== $stem ) {
-            $names[] = $parent;
+        $parent = $parent ? $parent : $stem;
+        $suffix = (string) substr( $stem, strlen( $parent ) );
+
+        $names = array( $stem, $parent );
+        if ( '-scaled' !== substr( $parent, -7 ) ) {
+            $names[] = $parent . '-scaled';
         }
 
-        $candidates = array();
-
-        foreach ( $names as $name ) {
-            foreach ( array( 'webp', 'jpg', 'jpeg', 'png', 'gif' ) as $extension ) {
-                $candidate = $dir . $name . '.' . $extension;
-                if ( ! in_array( $candidate, $candidates, true ) ) {
-                    $candidates[] = $candidate;
-                }
-            }
+        $sources = array();
+        $webps   = array();
+        foreach ( array_unique( $names ) as $name ) {
+            $sources[] = $dir . $name . ( isset( $ext[0] ) ? $ext[0] : '' );
+        }
+        foreach ( array_unique( array( $stem, $parent ) ) as $name ) {
+            $webps[] = $dir . $name . '.webp';
         }
 
-        return $candidates;
+        return array(
+            'dir'     => $dir,
+            'suffix'  => $suffix,
+            'sources' => $sources,
+            'webps'   => $webps,
+        );
     }
 
     /**
-     * Resolves relative file names to attachment ids, in as few queries as the
-     * chunk size allows.
+     * Resolves relative file names to the attachments that hold them.
+     *
+     * Both keys are asked at once: the name an attachment had before conversion and
+     * the name it has now.
      *
      * @param array $relatives Uploads-relative file names.
-     * @return array relative => attachment id.
+     * @return array Rows of post_id, meta_key, meta_value.
      */
     private function query_owners( array $relatives ) {
         global $wpdb;
@@ -2348,73 +2664,110 @@ class WP_Image_WebP_Converter_Queue {
         // phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- placeholders built above.
         $rows = $wpdb->get_results(
             $wpdb->prepare(
-                "SELECT m.meta_value AS relative, MIN(m.post_id) AS attachment_id
+                "SELECT m.post_id, m.meta_key, m.meta_value
                  FROM {$wpdb->postmeta} m
                  INNER JOIN {$wpdb->posts} p ON p.ID = m.post_id
-                 WHERE m.meta_key = '_wp_attached_file'
+                 WHERE m.meta_key IN ('_wp_attached_file', %s)
                    AND p.post_type = 'attachment'
-                   AND m.meta_value IN ({$placeholders})
-                 GROUP BY m.meta_value",
-                $relatives
+                   AND m.meta_value IN ({$placeholders})",
+                array_merge( array( self::META_SOURCE ), $relatives )
             ),
             ARRAY_A
         );
         // phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 
-        $owners = array();
-
-        foreach ( (array) $rows as $row ) {
-            $owners[ (string) $row['relative'] ] = (int) $row['attachment_id'];
-        }
-
-        return $owners;
+        return (array) $rows;
     }
 
     /**
-     * Turns an ownership result into a rewrite verdict.
+     * Turns the ownership found for a path into a rewrite verdict.
      *
-     * @param string $path  Path substring.
-     * @param int    $owner Attachment id, or 0 when nothing owns it.
+     * @param string $path      Path substring.
+     * @param array  $parts     From path_parts().
+     * @param array  $by_source Pre-conversion name => attachment ids.
+     * @param array  $by_file   Current name => attachment ids.
      * @return array
      */
-    private function judge( $path, $owner ) {
-        if ( $owner <= 0 ) {
+    private function judge( $path, array $parts, array $by_source, array $by_file ) {
+        $verdict = function ( $ok, $reason, $target, $owner ) {
             return array(
-                'ok'            => false,
-                'reason'        => 'no_local_attachment',
-                'target'        => '',
-                'attachment_id' => 0,
-            );
-        }
-
-        $target = $this->with_webp_extension( $path );
-
-        if ( '' === $target ) {
-            return array(
-                'ok'            => false,
-                'reason'        => 'no_local_attachment',
-                'target'        => '',
-                'attachment_id' => $owner,
-            );
-        }
-
-        $absolute = trailingslashit( $this->basedir() ) . substr( $target, strlen( $this->uploads_token() ) + 1 );
-
-        if ( ! file_exists( $absolute ) ) {
-            return array(
-                'ok'            => false,
-                'reason'        => 'no_webp_file',
+                'ok'            => $ok,
+                'reason'        => $reason,
                 'target'        => $target,
                 'attachment_id' => $owner,
             );
+        };
+
+        // (a) Converted since META_SOURCE existed: the attachment says which file it was.
+        foreach ( $parts['sources'] as $name ) {
+            if ( empty( $by_source[ $name ] ) ) {
+                continue;
+            }
+
+            if ( count( $by_source[ $name ] ) > 1 ) {
+                return $verdict( false, 'ambiguous_owner', '', 0 );
+            }
+
+            $owner   = key( $by_source[ $name ] );
+            $current = (string) get_post_meta( $owner, '_wp_attached_file', true );
+
+            if ( ! preg_match( '/\.webp$/i', $current ) ) {
+                return $verdict( false, 'no_webp_file', '', $owner );
+            }
+
+            $target = substr( $path, 0, (int) strrpos( $path, '/' ) + 1 ) . preg_replace( '/\.webp$/i', '', wp_basename( $current ) ) . $parts['suffix'] . '.webp';
+
+            return $this->upload_exists( $target )
+                ? $verdict( true, '', $target, $owner )
+                : $verdict( false, 'no_webp_file', $target, $owner );
         }
 
-        return array(
-            'ok'            => true,
-            'reason'        => '',
-            'target'        => $target,
-            'attachment_id' => $owner,
-        );
+        // (b) Still pointing at the old extension: not converted, so there is nothing to
+        // rewrite to, whatever .webp happens to be lying next to it.
+        foreach ( $parts['sources'] as $name ) {
+            if ( ! empty( $by_file[ $name ] ) ) {
+                return $verdict( false, 'no_webp_file', '', (int) key( $by_file[ $name ] ) );
+            }
+        }
+
+        // (c) Legacy: converted before META_SOURCE existed, so only the .webp name is known.
+        foreach ( $parts['webps'] as $name ) {
+            if ( empty( $by_file[ $name ] ) ) {
+                continue;
+            }
+
+            if ( count( $by_file[ $name ] ) > 1 ) {
+                return $verdict( false, 'ambiguous_owner', '', 0 );
+            }
+
+            $owner = key( $by_file[ $name ] );
+
+            if ( '' !== (string) get_post_meta( $owner, self::META_SOURCE, true ) ) {
+                return $verdict( false, 'no_local_attachment', '', $owner );
+            }
+
+            $target = $this->with_webp_extension( $path );
+
+            if ( '' === $target ) {
+                return $verdict( false, 'no_local_attachment', '', $owner );
+            }
+
+            return $this->upload_exists( $target )
+                ? $verdict( true, '', $target, $owner )
+                : $verdict( false, 'no_webp_file', $target, $owner );
+        }
+
+        return $verdict( false, 'no_local_attachment', '', 0 );
+    }
+
+    /**
+     * Whether the file a path found in content is on disk.
+     *
+     * @param string $target Path substring starting at the uploads folder.
+     * @return bool
+     */
+    private function upload_exists( $target ) {
+        return file_exists( trailingslashit( $this->basedir() ) . substr( $target, strlen( $this->uploads_token() ) + 1 ) );
     }
 
     /**
@@ -2816,6 +3169,8 @@ class WP_Image_WebP_Converter_Queue {
     public function rollback( $queue_id = 0 ) {
         global $wpdb;
 
+        $this->maybe_install();
+
         if ( ! $this->tables_exist() ) {
             return new WP_Error( 'wps_queue_no_tables', __( 'Las tablas de la cola no existen.', 'webp-studio' ) );
         }
@@ -2876,13 +3231,43 @@ class WP_Image_WebP_Converter_Queue {
             );
         }
 
-        $written = $this->write_value( $object_type, $object_id, $secondary, $old_value );
+        // Restoring overwrites whatever is there now. If it is not what the rewrite
+        // wrote, somebody edited it since and that edit would be lost.
+        $expected = isset( $row['new_hash'] ) ? (string) $row['new_hash'] : '';
+        $unchanged = ( '' !== $expected )
+            ? sha1( $current['value'] ) === $expected
+            : $this->normalise_for_compare( $old_value ) === $this->normalise_for_compare( $current['value'] );
+
+        $changed = new WP_Error(
+            'wps_queue_changed_since',
+            __( 'El contenido se modificó después de la reescritura. Restaurarlo ahora borraría esos cambios posteriores, así que no se ha tocado nada.', 'webp-studio' )
+        );
+
+        if ( ! $unchanged ) {
+            return $changed;
+        }
+
+        // Paths this rewrite replaced and the restored value would bring back.
+        foreach ( $this->extract_paths( $old_value ) as $path ) {
+            if ( false === strpos( $current['value'], $path ) && ! $this->upload_exists( $path ) ) {
+                return new WP_Error(
+                    'wps_queue_files_gone',
+                    __( 'No se puede restaurar: el valor anterior apunta a imágenes que ya no existen en el disco, porque los originales se eliminaron.', 'webp-studio' )
+                );
+            }
+        }
+
+        $written = $this->write_value( $object_type, $object_id, $secondary, $old_value, $current['value'] );
 
         if ( false === $written ) {
             return new WP_Error(
                 'wps_queue_rollback_failed',
                 __( 'No se pudo restaurar el valor anterior.', 'webp-studio' )
             );
+        }
+
+        if ( 0 === (int) $written ) {
+            return $changed;
         }
 
         $this->invalidate_cache( $object_type, $object_id, $secondary );
@@ -2916,6 +3301,22 @@ class WP_Image_WebP_Converter_Queue {
         );
     }
 
+    /**
+     * A value reduced to what a rewrite cannot change, for comparing old with current.
+     *
+     * Extensions of uploads paths become .webp and serialized length prefixes are
+     * dropped, because both differ between the value before and after a rewrite.
+     *
+     * @param string $value Stored value.
+     * @return string
+     */
+    private function normalise_for_compare( $value ) {
+        $token = preg_quote( $this->uploads_token(), '#' );
+        $value = preg_replace( '#(?<![A-Za-z0-9_-])(' . $token . '/[^\s"\'<>\\\\()\[\]]+)\.(?:jpe?g|png|gif)#i', '$1.webp', (string) $value );
+
+        return preg_replace( '/\bs:\d+:/', 's:', (string) $value );
+    }
+
     /* ------------------------------------------------------------------ */
     /* Verified purge of originals                                         */
     /* ------------------------------------------------------------------ */
@@ -2941,10 +3342,17 @@ class WP_Image_WebP_Converter_Queue {
      *              were registered for a later verified purge.
      */
     public function defer_original_purge( $attachment_id, $source, $old_metadata = null ) {
-        $files = $this->old_format_family( $source, $old_metadata );
+        $gate  = $this->purge_gate( $attachment_id, $this->old_format_family( $source, $old_metadata ) );
+        $files = $gate['files'];
 
         if ( empty( $files ) ) {
             return true;
+        }
+
+        if ( '' !== $gate['reason'] ) {
+            $this->write_pending_purge( $attachment_id, $files, self::PURGE_WAITING, $gate['reason'] );
+
+            return false;
         }
 
         $referenced = $this->family_is_referenced( $files, $attachment_id );
@@ -2982,15 +3390,15 @@ class WP_Image_WebP_Converter_Queue {
     /**
      * Every old-format file belonging to one attachment, relative to uploads.
      *
-     * Built from the previous metadata and then from the directory itself, so a
-     * subsize the metadata forgot about is still covered. Only the four source
-     * extensions are ever named, and only for this attachment's own stem: no
-     * prefix glob, because a glob in a directory holding real content has
-     * already destroyed user files once in this project.
+     * Built from the previous metadata and from the directory, so a subsize the
+     * metadata forgot about is still covered. Only files with the SAME extension as
+     * the source and a name that is exactly the stem, optionally "-scaled", optionally
+     * "-<W>x<H>": a prefix glob in a directory holding real content has already
+     * destroyed user files once in this project (foto.jpg took foto-playa.jpg with it).
      *
      * @param string     $source       Absolute path of the replaced file.
      * @param array|null $old_metadata Previous attachment metadata.
-     * @return array Uploads-relative paths, without duplicates.
+     * @return array Existing uploads-relative paths, without duplicates.
      */
     private function old_format_family( $source, $old_metadata ) {
         $base = trailingslashit( $this->basedir() );
@@ -3002,53 +3410,33 @@ class WP_Image_WebP_Converter_Queue {
             return array();
         }
 
-        $found = array( $relative_source => true );
+        $names = array( wp_basename( $relative_source ) );
 
-        if ( is_array( $old_metadata ) && ! empty( $old_metadata['sizes'] ) && is_array( $old_metadata['sizes'] ) ) {
-            foreach ( $old_metadata['sizes'] as $size ) {
-                if ( empty( $size['file'] ) ) {
-                    continue;
+        if ( is_array( $old_metadata ) ) {
+            $sizes = ( ! empty( $old_metadata['sizes'] ) && is_array( $old_metadata['sizes'] ) ) ? $old_metadata['sizes'] : array();
+
+            foreach ( $sizes as $size ) {
+                if ( ! empty( $size['file'] ) ) {
+                    $names[] = wp_basename( $size['file'] );
                 }
+            }
 
-                $name = wp_basename( $size['file'] );
-
-                if ( ! preg_match( '/\.(jpe?g|png|gif)$/i', $name ) ) {
-                    continue;
-                }
-
-                $found[ ltrim( str_replace( $base, '', $dir . '/' . $name ), '/' ) ] = true;
+            if ( ! empty( $old_metadata['original_image'] ) ) {
+                $names[] = wp_basename( $old_metadata['original_image'] );
             }
         }
 
-        // The stem, with any -scaled marker removed. Every subsize and the
-        // WordPress-side unscaled original sit in the same directory as the file
-        // that was just converted, so only the name varies from here on.
-        $name = self::stem_of( wp_basename( $relative_source ) );
+        $stem = self::stem_of( wp_basename( $relative_source ) );
 
-        if ( '' === $name ) {
+        if ( '' === $stem ) {
             return array();
         }
 
-        $resolved = array();
+        $pattern = '/^' . preg_quote( $stem, '/' ) . '(?:-scaled)?(?:-\d+x\d+)?\.' . preg_quote( pathinfo( $source, PATHINFO_EXTENSION ), '/' ) . '$/i';
 
-        foreach ( $found as $relative => $unused ) {
-            if ( '' !== $relative ) {
-                $resolved[ $relative ] = true;
-            }
-        }
-
-        foreach ( array( 'jpg', 'jpeg', 'png', 'gif' ) as $ext ) {
-            $candidate = ltrim( str_replace( $base, '', $dir . '/' . $name . '.' . $ext ), '/' );
-
-            if ( file_exists( $base . $candidate ) ) {
-                $resolved[ $candidate ] = true;
-            }
-
-            // Anchored to this attachment's exact stem, never to a shared prefix.
-            // A glob like "<stem>*" in a directory holding real content has
-            // already destroyed user files once in this project.
-            foreach ( (array) glob( $dir . '/' . $name . '-*.' . $ext ) as $match ) {
-                $resolved[ ltrim( str_replace( $base, '', $match ), '/' ) ] = true;
+        foreach ( (array) @scandir( $dir ) as $name ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+            if ( preg_match( $pattern, (string) $name ) ) {
+                $names[] = $name;
             }
         }
 
@@ -3056,15 +3444,123 @@ class WP_Image_WebP_Converter_Queue {
         // exist would make the next purge report a deletion that never happened.
         $existing = array();
 
-        foreach ( $resolved as $relative => $unused ) {
+        foreach ( $names as $name ) {
+            if ( ! preg_match( '/\.(jpe?g|png|gif)$/i', $name ) ) {
+                continue;
+            }
+
+            $relative = ltrim( str_replace( $base, '', $dir . '/' . $name ), '/' );
+
             if ( file_exists( $base . $relative ) ) {
                 $existing[ $relative ] = true;
             }
         }
 
-        unset( $wpdb );
-
         return array_keys( $existing );
+    }
+
+    /**
+     * Other attachments whose file or original name shares a stem.
+     *
+     * The LIKE only narrows the candidates; the equality of stem_of() in PHP decides.
+     *
+     * @param string $stem       Stem, as stem_of() returns it.
+     * @param int    $exclude_id Attachment to leave out.
+     * @return array|null Attachment id => array( 'file' => current path, 'source' => original path ),
+     *                    or null when the query failed: "nobody shares it" is then unproven.
+     */
+    public function stem_siblings( $stem, $exclude_id ) {
+        global $wpdb;
+
+        $found = array();
+
+        if ( '' === (string) $stem ) {
+            return $found;
+        }
+
+        $rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+            $wpdb->prepare(
+                "SELECT m.post_id, m.meta_key, m.meta_value
+                 FROM {$wpdb->postmeta} m
+                 INNER JOIN {$wpdb->posts} p ON p.ID = m.post_id
+                 WHERE m.meta_key IN ('_wp_attached_file', %s)
+                   AND m.meta_value LIKE %s
+                   AND m.post_id <> %d
+                   AND p.post_type = 'attachment'",
+                self::META_SOURCE,
+                $wpdb->esc_like( $stem ) . '%',
+                (int) $exclude_id
+            ),
+            ARRAY_A
+        );
+
+        if ( ! empty( $wpdb->last_error ) ) {
+            return null;
+        }
+
+        foreach ( (array) $rows as $row ) {
+            if ( self::stem_of( $row['meta_value'] ) !== (string) $stem ) {
+                continue;
+            }
+
+            $id = (int) $row['post_id'];
+
+            if ( ! isset( $found[ $id ] ) ) {
+                $found[ $id ] = array( 'file' => '', 'source' => '' );
+            }
+
+            $found[ $id ][ self::META_SOURCE === $row['meta_key'] ? 'source' : 'file' ] = (string) $row['meta_value'];
+        }
+
+        return $found;
+    }
+
+    /**
+     * The one check every deletion goes through.
+     *
+     * Whatever a stored list says, a file is only deletable when it belongs to this
+     * attachment alone: its stem is the attachment's own, it is not the attachment's
+     * current file, and no other attachment shares the stem (a translation sharing the
+     * file, b.jpg next to b.png, an image literally named foto-800x600.jpg). Lists
+     * written by v2.1.6 can contain foreign files, which are dropped here.
+     *
+     * @param int   $attachment_id Attachment post ID.
+     * @param array $files         Uploads-relative paths.
+     * @return array files: what may still be deleted; reason: '' when it may be deleted
+     *               now, otherwise why it has to wait.
+     */
+    private function purge_gate( $attachment_id, array $files ) {
+        $attachment_id = (int) $attachment_id;
+        $current       = (string) get_post_meta( $attachment_id, '_wp_attached_file', true );
+        $source        = (string) get_post_meta( $attachment_id, self::META_SOURCE, true );
+
+        // No META_SOURCE means converted by a version that did not record it: the
+        // current .webp has the same stem as the file it replaced.
+        $own  = self::stem_of( '' !== $source ? $source : $current );
+        $keep = array();
+
+        foreach ( $files as $relative ) {
+            if ( '' !== $own && $relative !== $current && preg_match( '/\.(jpe?g|png|gif)$/i', $relative ) && self::stem_of( $relative ) === $own ) {
+                $keep[] = $relative;
+            }
+        }
+
+        if ( empty( $keep ) ) {
+            return array( 'files' => array(), 'reason' => '' );
+        }
+
+        // null (query failed) is held like a sibling: a failed lookup proves nothing.
+        if ( $this->stem_siblings( $own, $attachment_id ) !== array() ) {
+            return array( 'files' => $keep, 'reason' => self::PURGE_REASON_SHARED );
+        }
+
+        $webp = trailingslashit( $this->basedir() ) . $current;
+
+        if ( ! preg_match( '/\.webp$/i', $current ) || ! is_file( $webp ) || ! filesize( $webp ) ) {
+            return array( 'files' => $keep, 'reason' => self::PURGE_REASON_NO_WEBP );
+        }
+
+        return array( 'files' => $keep, 'reason' => '' );
     }
 
     /**
@@ -3103,7 +3599,9 @@ class WP_Image_WebP_Converter_Queue {
             return false;
         }
 
-        return ! empty( $this->refs_present( array_keys( $stems ) ) );
+        $present = $this->refs_present( array_keys( $stems ) );
+
+        return null === $present ? null : ! empty( $present );
     }
 
     /**
@@ -3153,7 +3651,7 @@ class WP_Image_WebP_Converter_Queue {
      * Which of these stems the reference index knows about.
      *
      * @param array $stems Stem keys.
-     * @return array Subset of $stems that is present.
+     * @return array|null Subset of $stems that is present, or null when a query failed.
      */
     private function refs_present( array $stems ) {
         global $wpdb;
@@ -3162,8 +3660,9 @@ class WP_Image_WebP_Converter_Queue {
             return array();
         }
 
-        $refs = $this->refs_table();
-        $hits = array();
+        $refs  = $this->refs_table();
+        $hits  = array();
+        $stems = array_map( array( $this, 'ref_key' ), $stems );
 
         foreach ( array_chunk( $stems, 400 ) as $chunk ) {
             $placeholders = implode( ',', array_fill( 0, count( $chunk ), '%s' ) );
@@ -3176,6 +3675,10 @@ class WP_Image_WebP_Converter_Queue {
                 )
             );
             // phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+
+            if ( ! empty( $wpdb->last_error ) ) {
+                return null;
+            }
 
             foreach ( (array) $rows as $row ) {
                 $hits[ (string) $row ] = true;
@@ -3370,94 +3873,38 @@ class WP_Image_WebP_Converter_Queue {
 
             $deadline = microtime( true ) + $budget;
 
-            $rows = $this->pending_purge_rows( self::PURGE_PAGE );
+            // Resumes where the last tick stopped. Rows that stay (waiting ones) are
+            // not removed, so always reading the first page would starve the rest.
+            $cursor = (int) get_option( self::OPTION_PURGE_CURSOR, 0 );
 
-            foreach ( $rows as $row ) {
-                $attachment_id = (int) $row['post_id'];
-                $payload        = $this->decode_pending_purge( $row['meta_value'] );
+            while ( '' === $out['reason'] ) {
+                $rows = $this->pending_purge_rows( $cursor, self::PURGE_PAGE );
 
-                $out['scanned']++;
-
-                if ( empty( $payload['files'] ) ) {
-                    // A record with no files is a record of nothing. Clearing it
-                    // keeps the counter honest and the next page from re-reading it.
-                    if ( ! $out['dry_run'] ) {
-                        $this->clear_pending_purge( $attachment_id );
+                foreach ( $rows as $row ) {
+                    // Re-checked per row, not once per call. The index can be
+                    // invalidated by a restart between two rows of the same page,
+                    // and the whole point is that it never acts on a stale answer.
+                    if ( ! $this->purge_one( $row, $out ) ) {
+                        break 2;
                     }
 
-                    continue;
-                }
-
-                // Re-checked per row, not once per call. The index can be
-                // invalidated by a restart between two rows of the same page,
-                // and the whole point is that it never acts on a stale answer.
-                if ( ! $this->refs_ready() ) {
-                    $out['reason'] = 'refs_incomplete';
-                    break;
-                }
-
-                $referenced = $this->family_is_referenced( $payload['files'], $attachment_id );
-
-                if ( null === $referenced ) {
-                    $out['reason'] = 'refs_incomplete';
-                    break;
-                }
-
-                if ( $referenced ) {
-                    $out['waiting']++;
-
-                    if ( ! $out['dry_run'] ) {
-                        $this->write_pending_purge(
-                            $attachment_id,
-                            $payload['files'],
-                            self::PURGE_WAITING,
-                            self::PURGE_REASON_REFERENCED
-                        );
-                    }
+                    $cursor = (int) $row['meta_id'];
 
                     if ( microtime( true ) >= $deadline ) {
-                        break;
+                        $out['reason'] = 'budget';
+                        break 2;
                     }
-
-                    continue;
                 }
 
-                if ( $out['dry_run'] ) {
-                    $out['purged']++;
-                    $out['files'] += count( $payload['files'] );
-
-                    if ( microtime( true ) >= $deadline ) {
-                        break;
-                    }
-
-                    continue;
-                }
-
-                $removed = $this->remove_files( $payload['files'] );
-
-                // The log row is written for what went, not for what was
-                // attempted: a purge cannot be undone, so the audit trail has to
-                // be true or it is worse than nothing.
-                $this->write_purge_log( $attachment_id, $payload['files'], $removed );
-
-                $this->clear_pending_purge( $attachment_id );
-
-                if ( $removed > 0 ) {
-                    $out['purged']++;
-                    $out['files'] += $removed;
-                } else {
-                    // Nothing left on disk under those names. The record is
-                    // still cleared, otherwise it would be re-examined forever.
-                    $out['skipped']++;
-                }
-
-                if ( microtime( true ) >= $deadline ) {
-                    break;
+                if ( count( $rows ) < self::PURGE_PAGE ) {
+                    $cursor        = 0;
+                    $out['reason'] = 'drained';
                 }
             }
 
-            if ( '' === $out['reason'] ) {
-                $out['reason'] = ( count( $rows ) >= self::PURGE_PAGE ) ? 'budget' : 'drained';
+            // A dry run must leave the next real run where it was.
+            if ( ! $out['dry_run'] ) {
+                update_option( self::OPTION_PURGE_CURSOR, $cursor, false );
             }
 
             $out['remaining'] = $this->pending_purge_count();
@@ -3475,23 +3922,113 @@ class WP_Image_WebP_Converter_Queue {
     }
 
     /**
+     * Examines one pending purge: deletes it, holds it, or drops what is not its own.
+     *
+     * @param array $row Meta row: meta_id, post_id, meta_value.
+     * @param array $out Counters, by reference.
+     * @return bool False when the run has to stop, with the reason in $out.
+     */
+    private function purge_one( array $row, array &$out ) {
+        $attachment_id = (int) $row['post_id'];
+        $payload       = $this->decode_pending_purge( $row['meta_value'] );
+        $dry_run       = $out['dry_run'];
+
+        $out['scanned']++;
+
+        // Stored lists from older versions can name files that are not this
+        // attachment's. They are dropped here, silently, before anything else.
+        $gate  = $this->purge_gate( $attachment_id, $payload['files'] );
+        $files = $gate['files'];
+
+        if ( empty( $files ) ) {
+            // A record with nothing of its own left is a record of nothing. Clearing it
+            // keeps the counter honest and the next page from re-reading it.
+            if ( ! $dry_run ) {
+                $this->clear_pending_purge( $attachment_id );
+            }
+
+            return true;
+        }
+
+        if ( ! $this->refs_ready() ) {
+            $out['reason'] = 'refs_incomplete';
+            return false;
+        }
+
+        if ( '' !== $gate['reason'] ) {
+            $out['waiting']++;
+
+            if ( ! $dry_run ) {
+                $this->write_pending_purge( $attachment_id, $files, self::PURGE_WAITING, $gate['reason'] );
+            }
+
+            return true;
+        }
+
+        $referenced = $this->family_is_referenced( $files, $attachment_id );
+
+        if ( null === $referenced ) {
+            $out['reason'] = 'refs_incomplete';
+            return false;
+        }
+
+        if ( $referenced ) {
+            $out['waiting']++;
+
+            if ( ! $dry_run ) {
+                $this->write_pending_purge( $attachment_id, $files, self::PURGE_WAITING, self::PURGE_REASON_REFERENCED );
+            }
+
+            return true;
+        }
+
+        if ( $dry_run ) {
+            $out['purged']++;
+            $out['files'] += count( $files );
+
+            return true;
+        }
+
+        $removed = $this->remove_files( $files );
+
+        // The log row is written for what went, not for what was attempted: a purge
+        // cannot be undone, so the audit trail has to be true or it is worse than nothing.
+        $this->write_purge_log( $attachment_id, $files, $removed );
+
+        $this->clear_pending_purge( $attachment_id );
+
+        if ( $removed > 0 ) {
+            $out['purged']++;
+            $out['files'] += $removed;
+        } else {
+            // Nothing left on disk under those names. The record is still cleared,
+            // otherwise it would be re-examined forever.
+            $out['skipped']++;
+        }
+
+        return true;
+    }
+
+    /**
      * A page of attachments holding a pending purge, oldest row first.
      *
+     * @param int $after Meta id to continue after.
      * @param int $limit Maximum rows.
      * @return array
      */
-    private function pending_purge_rows( $limit ) {
+    private function pending_purge_rows( $after, $limit ) {
         global $wpdb;
 
         return (array) $wpdb->get_results(
             $wpdb->prepare(
                 // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name from $wpdb->prefix.
-                "SELECT m.post_id, m.meta_value
+                "SELECT m.meta_id, m.post_id, m.meta_value
                  FROM {$wpdb->postmeta} m
-                 WHERE m.meta_key = %s
+                 WHERE m.meta_key = %s AND m.meta_id > %d
                  ORDER BY m.meta_id ASC
                  LIMIT %d",
                 self::META_PENDING_PURGE,
+                (int) $after,
                 (int) $limit
             ),
             ARRAY_A
@@ -3780,5 +4317,6 @@ class WP_Image_WebP_Converter_Queue {
         delete_option( 'wp_image_webp_converter_queue_enqueued' );
         delete_option( 'wp_image_webp_converter_queue_updated_at' );
         delete_option( 'wp_image_webp_converter_queue_replacements' );
+        delete_option( self::OPTION_PURGE_CURSOR );
     }
 }

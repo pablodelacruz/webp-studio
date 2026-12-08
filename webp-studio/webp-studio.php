@@ -3,7 +3,7 @@
  * Plugin Name:       WebP Studio
  * Plugin URI:        https://example.com/webp-studio
  * Description:       Convierte automáticamente JPEG, PNG y GIF a WebP y elimina el original, haciendo que WordPress sirva únicamente WebP. La conversión de imágenes existentes se ejecuta en segundo plano mediante WP-Cron.
- * Version:           2.1.6
+ * Version:           2.1.7
  * Requires at least: 5.0
  * Requires PHP:      7.0
  * Author:            Assistant
@@ -35,7 +35,7 @@ class WP_Image_WebP_Converter {
     const OPTION_UPDATED = 'wp_image_webp_converter_updated_at';
 
     const CRON_HOOK          = 'wp_image_webp_converter_batch';
-    const LOCK_TRANSIENT     = 'wp_image_webp_converter_batch_lock';
+    const LOCK_NAME          = 'wp_image_webp_converter_batch_lock';
     const LOCK_TTL           = 300;
     const CRON_BATCH_SIZE    = 5;
     const REQUEST_BATCH_SIZE = 3;
@@ -71,14 +71,6 @@ class WP_Image_WebP_Converter {
     const SKIPS_LIMIT  = 20;
 
     const SUPPORTED_MIMES = array( 'image/jpeg', 'image/png', 'image/gif' );
-
-    /**
-     * Reentrancy guard. The bulk path calls wp_update_attachment_metadata() itself,
-     * so without this the upload filter would recurse into a second conversion.
-     *
-     * @var bool
-     */
-    private $converting = false;
 
     /**
      * Per-request options cache. Avoids repeated get_option() calls from filters
@@ -149,7 +141,6 @@ class WP_Image_WebP_Converter {
         // AJAX.
         add_action( 'wp_ajax_wp_image_webp_converter_get_status', array( $this, 'ajax_get_status' ) );
         add_action( 'wp_ajax_wp_image_webp_converter_run_batch', array( $this, 'ajax_run_batch' ) );
-        add_action( 'wp_ajax_wp_image_webp_converter_cleanup_orphans', array( $this, 'ajax_cleanup_orphans' ) );
         add_action( 'wp_ajax_wp_image_webp_converter_clear_history', array( $this, 'ajax_clear_history' ) );
         add_action( 'wp_ajax_wp_image_webp_converter_get_history', array( $this, 'ajax_get_history' ) );
         add_action( 'wp_ajax_wp_image_webp_converter_preview', array( $this, 'ajax_preview' ) );
@@ -675,19 +666,30 @@ class WP_Image_WebP_Converter {
      * @return array|false New WebP metadata, or false on any failure.
      */
     private function convert_attachment( $attachment_id, $options, $old_metadata = null ) {
-        // Guard the whole conversion. wp_generate_attachment_metadata() reaches image
-        // helpers that can re-enter the upload filter, so a narrow guard around only the
-        // metadata writes would still recurse.
-        $this->converting = true;
+        $attachment_id = (int) $attachment_id;
+        $queue         = $this->queue();
+        $lock          = 'wp_image_webp_converter_convert_' . $attachment_id;
+
+        // The upload shutdown hook, a cron batch and a CLI batch can reach the same id.
+        if ( ! $queue->acquire_lock( $lock ) ) {
+            return false;
+        }
+
         try {
+            // Another process may have finished it while this one was waiting.
+            clean_post_cache( $attachment_id );
+            if ( 'image/webp' === get_post_mime_type( $attachment_id ) ) {
+                return false;
+            }
+
             return $this->convert_attachment_locked( $attachment_id, $options, $old_metadata );
         } finally {
-            $this->converting = false;
+            $queue->release_lock( $lock );
         }
     }
 
     /**
-     * Performs the conversion. Callers must hold the reentrancy guard.
+     * Performs the conversion. Callers must hold the per-attachment lock.
      *
      * @param int        $attachment_id Attachment post ID.
      * @param array      $options       Plugin options.
@@ -695,6 +697,11 @@ class WP_Image_WebP_Converter {
      * @return array|false
      */
     private function convert_attachment_locked( $attachment_id, $options, $old_metadata = null ) {
+        // A real wp-cron.php request does not load the admin includes these live in.
+        require_once ABSPATH . 'wp-admin/includes/file.php';
+        require_once ABSPATH . 'wp-admin/includes/image.php';
+        require_once ABSPATH . 'wp-admin/includes/media.php';
+
         $attachment_id = (int) $attachment_id;
         $relative      = get_post_meta( $attachment_id, '_wp_attached_file', true );
 
@@ -705,43 +712,64 @@ class WP_Image_WebP_Converter {
             return false;
         }
 
-        $source = $this->abs_path( $relative );
+        // Read now: wp_generate_attachment_metadata() stores the new metadata while it
+        // generates the sizes, so after it the old record is gone.
+        if ( null === $old_metadata ) {
+            $old_metadata = wp_get_attachment_metadata( $attachment_id );
+        }
+
+        // ".jpe" and friends would make the target the source itself.
+        if ( ! preg_match( '/\.(jpe?g|png|gif)$/i', $relative, $ext ) ) {
+            $this->skip( $attachment_id, 'unsupported_extension', __( 'La extensión del archivo no es .jpg, .jpeg, .png ni .gif.', 'webp-studio' ) );
+            return false;
+        }
+
+        $source      = $this->abs_path( $relative );
+        $base        = substr( $relative, 0, -strlen( $ext[0] ) );
+        $mime        = get_post_mime_type( $attachment_id );
+        $quality     = isset( $options['quality'] ) ? (int) $options['quality'] : 80;
+        $source_size = 0;
+        $adopt       = false;
+
         if ( ! file_exists( $source ) ) {
-            $this->skip( $attachment_id, 'file_missing', __( 'El archivo original no existe en el disco.', 'webp-studio' ) );
-            return false;
-        }
+            // Recovery for a v2.1.6 conversion that deleted the source but left a good
+            // WebP behind: adopt it when nothing else already owns it.
+            if ( ! $this->webp_is_valid( $this->abs_path( $base . '.webp' ) ) || $this->webp_owned_by_other( $base . '.webp', $attachment_id ) ) {
+                $this->skip( $attachment_id, 'file_missing', __( 'El archivo original no existe en el disco.', 'webp-studio' ) );
+                return false;
+            }
+            $adopt = true;
+        } else {
+            // Capture the source size now: the original is deleted further down, so it
+            // cannot be measured afterwards. This is what makes the reported saving real
+            // rather than a comparison of a file against itself.
+            $source_size = (int) filesize( $source );
 
-        $mime = get_post_mime_type( $attachment_id );
+            // Animated GIFs cannot survive conversion: no editor reads past frame 1.
+            if ( 'image/gif' === $mime && $this->is_animated_gif( $source ) ) {
+                $this->skip( $attachment_id, 'animated_gif', __( 'GIF animado: se conserva para no perder los fotogramas.', 'webp-studio' ) );
+                return false;
+            }
 
-        // Capture the source size now: the original is deleted further down, so it
-        // cannot be measured afterwards. This is what makes the reported saving real
-        // rather than a comparison of a file against itself.
-        $source_size = (int) filesize( $source );
+            $info = @getimagesize( $source ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+            if ( ! $info ) {
+                $this->skip( $attachment_id, 'unreadable', __( 'El archivo no se pudo leer como imagen.', 'webp-studio' ) );
+                return false;
+            }
 
-        // Animated GIFs cannot survive conversion: no editor reads past frame 1.
-        if ( 'image/gif' === $mime && $this->is_animated_gif( $source ) ) {
-            $this->skip( $attachment_id, 'animated_gif', __( 'GIF animado: se conserva para no perder los fotogramas.', 'webp-studio' ) );
-            return false;
-        }
-
-        $info = @getimagesize( $source ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
-        if ( ! $info ) {
-            $this->skip( $attachment_id, 'unreadable', __( 'El archivo no se pudo leer como imagen.', 'webp-studio' ) );
-            return false;
-        }
-
-        $pixels = (int) $info[0] * (int) $info[1];
-        if ( $pixels > self::MAX_PIXELS ) {
-            $this->skip(
-                $attachment_id,
-                'too_large',
-                sprintf(
-                    /* translators: %s: megapixel count. */
-                    __( 'Supera el límite de seguridad (%s MP).', 'webp-studio' ),
-                    number_format_i18n( round( $pixels / 1000000, 1 ) )
-                )
-            );
-            return false;
+            $pixels = (int) $info[0] * (int) $info[1];
+            if ( $pixels > self::MAX_PIXELS ) {
+                $this->skip(
+                    $attachment_id,
+                    'too_large',
+                    sprintf(
+                        /* translators: %s: megapixel count. */
+                        __( 'Supera el límite de seguridad (%s MP).', 'webp-studio' ),
+                        number_format_i18n( round( $pixels / 1000000, 1 ) )
+                    )
+                );
+                return false;
+            }
         }
 
         // Ask WordPress whether it can actually produce WebP, instead of assuming GD.
@@ -750,20 +778,50 @@ class WP_Image_WebP_Converter {
             return false;
         }
 
-        $webp_relative = preg_replace( '/\.(jpe?g|png|gif)$/i', '.webp', $relative );
-        $webp_abs     = $this->abs_path( $webp_relative );
-        $quality      = isset( $options['quality'] ) ? (int) $options['quality'] : 80;
+        if ( $adopt ) {
+            $webp_relative = $base . '.webp';
+            $webp_abs      = $this->abs_path( $webp_relative );
+        } else {
+            $webp_relative = $this->pick_webp_target( $base, $ext[1], $attachment_id );
+            if ( '' === $webp_relative ) {
+                $this->skip( $attachment_id, 'target_taken', __( 'No se encontró un nombre libre para el WebP; el original se conservó.', 'webp-studio' ) );
+                return false;
+            }
+            $webp_abs = $this->abs_path( $webp_relative );
 
-        if ( ! $this->encode_webp( $source, $webp_abs, $mime, $quality ) ) {
-            $this->skip( $attachment_id, 'encode_failed', __( 'Falló la codificación; el original se conservó.', 'webp-studio' ) );
-            return false;
+            // The target was proven not to exist, so removing it on failure is safe.
+            if ( ! $this->encode_webp( $source, $webp_abs, $mime, $quality ) ) {
+                @unlink( $webp_abs ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+                $this->skip( $attachment_id, 'encode_failed', __( 'Falló la codificación; el original se conservó.', 'webp-studio' ) );
+                return false;
+            }
         }
 
         // Generate the replacement metadata before deleting anything.
         $new_metadata = wp_generate_attachment_metadata( $attachment_id, $webp_abs );
         if ( ! is_array( $new_metadata ) || empty( $new_metadata['width'] ) ) {
+            // Core already wrote the half-built metadata to the database.
+            if ( is_array( $old_metadata ) ) {
+                wp_update_attachment_metadata( $attachment_id, $old_metadata );
+            } else {
+                delete_post_meta( $attachment_id, '_wp_attachment_metadata' );
+            }
+
+            // Only what this conversion created: an adopted WebP and its sizes were already there.
+            if ( ! $adopt ) {
+                $stem = preg_quote( pathinfo( $webp_abs, PATHINFO_FILENAME ), '/' );
+                $made = array( $webp_abs );
+                foreach ( ( is_array( $new_metadata ) && ! empty( $new_metadata['sizes'] ) ) ? (array) $new_metadata['sizes'] : array() as $size ) {
+                    if ( ! empty( $size['file'] ) && preg_match( '/^' . $stem . '-\d+x\d+\.webp$/', wp_basename( $size['file'] ) ) ) {
+                        $made[] = dirname( $webp_abs ) . '/' . wp_basename( $size['file'] );
+                    }
+                }
+                foreach ( $made as $file ) {
+                    @unlink( $file ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+                }
+            }
+
             $this->skip( $attachment_id, 'metadata_failed', __( 'No se pudieron generar las miniaturas; el original se conservó.', 'webp-studio' ) );
-            @unlink( $webp_abs ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
             return false;
         }
 
@@ -772,9 +830,20 @@ class WP_Image_WebP_Converter {
             $webp_relative = $new_metadata['file'];
         }
 
-        if ( null === $old_metadata ) {
-            $old_metadata = wp_get_attachment_metadata( $attachment_id );
-        }
+        // The record flips before the purge is registered: the purge gate reads the
+        // source and the current file from it.
+        update_post_meta( $attachment_id, WP_Image_WebP_Converter_Queue::META_SOURCE, $relative );
+        update_post_meta( $attachment_id, '_wp_attached_file', $webp_relative );
+
+        wp_update_post(
+            array(
+                'ID'             => $attachment_id,
+                'post_mime_type' => 'image/webp',
+            )
+        );
+
+        $this->update_guid( $attachment_id, $source, $this->abs_path( $webp_relative ) );
+        update_post_meta( $attachment_id, self::CONVERTED_META, '1' );
 
         // The previous format is NOT removed here any more. It becomes a pending
         // purge instead.
@@ -793,18 +862,6 @@ class WP_Image_WebP_Converter {
         if ( ! empty( $options['delete_original'] ) ) {
             $removed_now = $this->queue()->defer_original_purge( $attachment_id, $source, $old_metadata );
         }
-
-        update_post_meta( $attachment_id, '_wp_attached_file', $webp_relative );
-
-        wp_update_post(
-            array(
-                'ID'             => $attachment_id,
-                'post_mime_type' => 'image/webp',
-            )
-        );
-
-        $this->update_guid( $attachment_id, $source, $this->abs_path( $webp_relative ) );
-        update_post_meta( $attachment_id, self::CONVERTED_META, '1' );
 
         // $source_size was captured before the original was deleted.
         $before = ! empty( $old_metadata['filesize'] ) ? (int) $old_metadata['filesize'] : $source_size;
@@ -915,6 +972,67 @@ class WP_Image_WebP_Converter {
     }
 
     /**
+     * First free uploads-relative WebP name for a source: b.jpg gives b.webp, and b.png
+     * then gives b-png.webp, b-png-2.webp and so on.
+     *
+     * A name is taken when the file exists or when another attachment sharing the
+     * stem already points at it. Distinct names are what keeps two sources with the
+     * same base from overwriting each other's WebP.
+     *
+     * @param string $base          Uploads-relative path without extension.
+     * @param string $ext           Source extension without the dot.
+     * @param int    $attachment_id Attachment being converted.
+     * @return string Relative path, or '' when none is free.
+     */
+    private function pick_webp_target( $base, $ext, $attachment_id ) {
+        $taken = array();
+        $stem  = WP_Image_WebP_Converter_Queue::stem_of( $base . '.' . $ext );
+
+        $siblings = $this->queue()->stem_siblings( $stem, $attachment_id );
+
+        // A failed lookup cannot show the name is free, so nothing is converted.
+        if ( null === $siblings ) {
+            return '';
+        }
+
+        foreach ( $siblings as $sibling ) {
+            $taken[ $sibling['file'] ] = true;
+        }
+
+        $ext       = strtolower( $ext );
+        $candidate = $base . '.webp';
+
+        for ( $i = 0; $i < 50; $i++ ) {
+            if ( ! isset( $taken[ $candidate ] ) && ! file_exists( $this->abs_path( $candidate ) ) ) {
+                return $candidate;
+            }
+
+            $candidate = $base . '-' . $ext . ( $i ? '-' . ( $i + 1 ) : '' ) . '.webp';
+        }
+
+        return '';
+    }
+
+    /**
+     * Whether another attachment already points at this uploads-relative path.
+     *
+     * @param string $relative      Uploads-relative path.
+     * @param int    $attachment_id Attachment to exclude.
+     * @return bool
+     */
+    private function webp_owned_by_other( $relative, $attachment_id ) {
+        global $wpdb;
+
+        return (bool) $wpdb->get_var( // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+            $wpdb->prepare(
+                "SELECT post_id FROM {$wpdb->postmeta} WHERE meta_key = '_wp_attached_file' AND meta_value = %s AND post_id <> %d LIMIT 1",
+                $relative,
+                (int) $attachment_id
+            )
+        );
+    }
+
+    /**
      * Whether this server's image editors can produce WebP.
      *
      * @return bool
@@ -964,7 +1082,9 @@ class WP_Image_WebP_Converter {
                 return false;
             }
             $editable = $promoted;
-            $temp     = $promoted;
+            // to_truecolor_temp() hands the source back when it needs no promotion:
+            // that is the user's file, never a temporary one.
+            $temp     = ( $promoted !== $source ) ? $promoted : null;
         }
 
         try {
@@ -1052,24 +1172,26 @@ class WP_Image_WebP_Converter {
     }
 
     /**
-     * Promotes a palette image to truecolor and writes it to a temporary file.
+     * Promotes a palette image to truecolor and writes it to a temporary PNG.
      *
      * The caller encodes that temporary file and deletes it. Nothing is written next
-     * to the original, and the original is never modified.
-     *
-     * Transparency in a palette PNG is composited onto white, because promoting it to
-     * truecolor through GD would otherwise drop the alpha channel entirely.
+     * to the original, and the original is never modified. Transparency survives:
+     * the temporary file is a PNG with an alpha channel, not a JPEG.
      *
      * @param string $source Absolute source path.
      * @param string $mime   Source MIME type.
-     * @return string|WP_Error Temporary file path, WP_Error on failure.
+     * @return string|WP_Error Temporary file path, the source itself when it needs no
+     *                         promotion, WP_Error on failure.
      */
     private function to_truecolor_temp( $source, $mime ) {
-        if ( 'image/gif' === $mime ) {
-            $image = @imagecreatefromgif( $source ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
-        } else {
-            $image = @imagecreatefrompng( $source ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+        $loader = ( 'image/gif' === $mime ) ? 'imagecreatefromgif' : 'imagecreatefrompng';
+
+        // Imagick-only host: the editor reads the file as it is.
+        if ( ! function_exists( $loader ) ) {
+            return $source;
         }
+
+        $image = @$loader( $source ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
 
         if ( ! $image ) {
             return new WP_Error( 'wcfn_load_failed', __( 'No se pudo leer la imagen.', 'webp-studio' ) );
@@ -1081,33 +1203,27 @@ class WP_Image_WebP_Converter {
             return $source;
         }
 
-        $width  = imagesx( $image );
-        $height = imagesy( $image );
-        $canvas = imagecreatetruecolor( $width, $height );
-
-        if ( ! $canvas ) {
+        if ( ! imagepalettetotruecolor( $image ) ) {
             imagedestroy( $image );
             return new WP_Error( 'wcfn_alloc_failed', __( 'No se pudo reservar memoria para la imagen.', 'webp-studio' ) );
         }
 
-        if ( 'image/png' === $mime ) {
-            $white = imagecolorallocate( $canvas, 255, 255, 255 );
-            imagefilledrectangle( $canvas, 0, 0, $width - 1, $height - 1, $white );
-            imagealphablending( $canvas, false );
-            imagesavealpha( $canvas, true );
-        }
+        imagealphablending( $image, false );
+        imagesavealpha( $image, true );
 
-        imagecopy( $canvas, $image, 0, 0, 0, 0, $width, $height );
-        imagedestroy( $image );
-
-        $temp = wp_tempnam( $source );
-        if ( ! $temp ) {
-            imagedestroy( $canvas );
+        // The name must end in .png or Imagick cannot tell the format. wp_tempnam()
+        // creates its own empty file, which is removed so none is left behind.
+        $reserved = wp_tempnam( $source );
+        if ( ! $reserved ) {
+            imagedestroy( $image );
             return new WP_Error( 'wcfn_temp_failed', __( 'No se pudo crear el archivo temporal.', 'webp-studio' ) );
         }
 
-        $written = imagejpeg( $canvas, $temp, 100 );
-        imagedestroy( $canvas );
+        @unlink( $reserved ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+        $temp = $reserved . '.png';
+
+        $written = imagepng( $image, $temp );
+        imagedestroy( $image );
 
         if ( ! $written ) {
             @unlink( $temp ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
@@ -1124,19 +1240,25 @@ class WP_Image_WebP_Converter {
      * @return bool
      */
     private function is_animated_gif( $path ) {
-        $info = @getimagesize( $path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
-        if ( is_array( $info ) && isset( $info['frames'] ) && (int) $info['frames'] > 1 ) {
-            return true;
-        }
-
         $handle = @fopen( $path, 'rb' ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
         if ( ! $handle ) {
             return false;
         }
-        $head = fread( $handle, 262144 );
+
+        // The whole file, in chunks: a second frame can sit past any fixed prefix. The
+        // 3-byte tail keeps a signature split across two chunks from being missed.
+        $frames = 0;
+        $tail   = '';
+
+        while ( $frames < 2 && ! feof( $handle ) ) {
+            $chunk   = $tail . (string) fread( $handle, 1048576 );
+            $frames += substr_count( $chunk, "\x00\x21\xF9\x04" );
+            $tail    = substr( $chunk, -3 );
+        }
+
         fclose( $handle );
 
-        return substr_count( (string) $head, "\x00\x21\xF9\x04" ) > 1;
+        return $frames > 1;
     }
 
     /**
@@ -1219,15 +1341,15 @@ class WP_Image_WebP_Converter {
         }
 
         // Prevent two concurrent runs from processing the same cursor range.
-        if ( get_transient( self::LOCK_TRANSIENT ) ) {
+        $queue = $this->queue();
+        if ( ! $queue->acquire_lock( self::LOCK_NAME ) ) {
             return 0;
         }
-        set_transient( self::LOCK_TRANSIENT, time(), self::LOCK_TTL );
 
         try {
             return $this->run_batch( (int) $limit );
         } finally {
-            delete_transient( self::LOCK_TRANSIENT );
+            $queue->release_lock( self::LOCK_NAME );
         }
     }
 
@@ -1278,6 +1400,10 @@ class WP_Image_WebP_Converter {
         $highest            = $cursor;
 
         foreach ( $ids as $id ) {
+            // Before converting, not after: a fatal on this image must not make the
+            // next tick start from it again.
+            update_option( self::OPTION_CURSOR, $id );
+
             $metadata = $this->convert_attachment( $id, $options, null );
 
             if ( is_array( $metadata ) ) {
@@ -1472,35 +1598,6 @@ class WP_Image_WebP_Converter {
     }
 
     /**
-     * Removes thumbnail files that no attachment references.
-     */
-    public function ajax_cleanup_orphans() {
-        $this->require_nonce();
-
-        $dry_run = isset( $_REQUEST['dry_run'] )
-            && '1' === sanitize_text_field( wp_unslash( $_REQUEST['dry_run'] ) );
-        $result  = $this->cleanup_orphans( $dry_run );
-
-        wp_send_json_success(
-            array(
-                'removed' => $result['removed'],
-                'files'   => $result['files'],
-                'message' => $dry_run
-                    ? sprintf(
-                        /* translators: %d: number of files. */
-                        __( '%d archivos huérfanos serían eliminados. Ejecuta la limpieza para confirmarlo.', 'webp-studio' ),
-                        $result['removed']
-                    )
-                    : sprintf(
-                        /* translators: %d: number of files. */
-                        __( '%d archivos huérfanos eliminados.', 'webp-studio' ),
-                        $result['removed']
-                    ),
-            )
-        );
-    }
-
-    /**
      * Builds the status payload.
      *
      * A boolean flag is returned instead of a translated string so the browser
@@ -1550,19 +1647,6 @@ class WP_Image_WebP_Converter {
         remove_filter( 'wp_editor_set_quality', $apply_quality, 999 );
 
         return is_wp_error( $saved ) || empty( $saved['path'] ) ? false : $saved['path'];
-    }
-
-    /**
-     * Convenience wrapper returning a usable path even when encoding fails.
-     *
-     * @param string $source  Absolute source path.
-     * @param int    $quality Quality 0-100.
-     * @return string
-     */
-    public function get_preview_path( $source, $quality ) {
-        $path = $this->encode_preview( $source, $quality );
-
-        return $path ? $path : $source;
     }
 
     public function build_status_payload() {
@@ -1758,7 +1842,7 @@ class WP_Image_WebP_Converter {
         }
 
 
-        set_transient( $key, array( $path, $path ), DAY_IN_SECONDS );
+        set_transient( $key, array( 'path' => $path ), DAY_IN_SECONDS );
         wp_send_json_success( $this->preview_payload( $path, $file, $quality ) );
 
 
@@ -1980,6 +2064,7 @@ class WP_Image_WebP_Converter {
                 'include_revisions' => $this->request_flag( 'include_revisions' ),
                 'include_options'   => ! $this->request_flag( 'skip_options' ),
                 'restart'           => $this->request_flag( 'restart' ),
+                'explicit'          => true,
                 'budget'            => WP_Image_WebP_Converter_Queue::AJAX_BUDGET,
             )
         );
@@ -2220,7 +2305,7 @@ class WP_Image_WebP_Converter {
         if ( ! empty( $result['dry_run'] ) ) {
             return sprintf(
                 /* translators: 1: attachments examined, 2: files that would be removed, 3: held back. */
-                __( 'Simulación: %1$d revisados, %2$d archivos se borrarían y %3$d se guardarían porque algo los sigue usando. No se ha escrito nada.', 'webp-studio' ),
+                __( 'Simulación: %1$d revisados, %2$d archivos se borrarían y %3$d se conservarían (siguen en uso, comparten archivo o les falta el WebP). No se ha escrito nada.', 'webp-studio' ),
                 (int) $result['scanned'],
                 (int) $result['files'],
                 (int) $result['waiting']
@@ -2229,7 +2314,7 @@ class WP_Image_WebP_Converter {
 
         return sprintf(
             /* translators: 1: attachments reviewed, 2: originals deleted, 3: held back because still referenced. */
-            __( 'Verificados %1$d originales: %2$d eliminados y %3$d conservados porque algún contenido los sigue usando.', 'webp-studio' ),
+            __( 'Verificados %1$d originales: %2$d eliminados y %3$d conservados (siguen en uso, comparten archivo o les falta el WebP).', 'webp-studio' ),
             (int) $result['scanned'],
             (int) $result['purged'],
             (int) $result['waiting']
@@ -2248,168 +2333,6 @@ class WP_Image_WebP_Converter {
             false,
             dirname( plugin_basename( __FILE__ ) ) . '/languages'
         );
-    }
-
-    /* ------------------------------------------------------------------ */
-    /* Orphan maintenance                                                  */
-    /* ------------------------------------------------------------------ */
-
-    /**
-     * Deletes old-format uploads that no attachment references.
-     *
-     * Scoped to images still referenced by a non-WebP attachment, plus thumbnails
-     * whose attachment is gone or already converted.
-     *
-     * Public so the WP-CLI layer can run the same scan the admin screen runs.
-     * $dry_run is honoured by this method itself and is not re-implemented by the
-     * caller: a CLI-side simulation would report files it never identified.
-     *
-     * @param bool $dry_run When true, report what would go without deleting.
-     * @return array {
-     *     @type int   $removed Number of files removed (or that would be removed).
-     *     @type array $files   Relative paths of a sample of those files, max 25.
-     * }
-     */
-    public function cleanup_orphans( $dry_run = false ) {
-        $uploads = wp_upload_dir();
-        $base    = trailingslashit( $uploads['basedir'] );
-
-        $iterator = new RecursiveIteratorIterator(
-            new RecursiveDirectoryIterator( $base, FilesystemIterator::SKIP_DOTS ),
-            RecursiveIteratorIterator::CHILD_FIRST
-        );
-
-        // One query for the whole scan instead of one per file.
-        $index = $this->build_stem_index();
-
-        $removed = array();
-        $scanned = 0;
-
-        foreach ( $iterator as $file ) {
-            if ( ++$scanned > 20000 ) {
-                break;
-            }
-
-            if ( ! $file->isFile() ) {
-                continue;
-            }
-
-            $ext = strtolower( $file->getExtension() );
-            if ( ! in_array( $ext, array( 'jpg', 'jpeg', 'png', 'gif' ), true ) ) {
-                continue;
-            }
-
-            if ( $this->orphan_in_use( $base, $file->getPathname(), $index ) ) {
-                continue;
-            }
-
-            if ( $dry_run ) {
-                $removed[] = ltrim( str_replace( $base, '', $file->getPathname() ), '/' );
-                continue;
-            }
-
-            if ( @unlink( $file->getPathname() ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_system_operations_unlink
-                $removed[] = ltrim( str_replace( $base, '', $file->getPathname() ), '/' );
-            }
-        }
-
-        if ( ! $dry_run && $removed ) {
-            wp_cache_flush();
-            $this->log( 'Orphan cleanup removed ' . count( $removed ) . ' files.' );
-        }
-
-        return array(
-            'removed' => count( $removed ),
-            'files'   => array_slice( $removed, 0, 25 ),
-        );
-    }
-
-    /**
-     * Whether a file must be kept because an attachment still needs the old format.
-     *
-     * Matching is done on the shared filename stem rather than the full file name.
-     * An intermediate size is named "<stem>-<W>x<H>.<ext>", so its own basename will
-     * never match the attachment's "_wp_attached_file" value; the stem does.
-     *
-     * @param string $base Uploads base directory.
-     * @param string $path Absolute file path.
-     * @return bool True when the file must be kept.
-     */
-    private function orphan_in_use( $base, $path, $index = null ) {
-        $relative = ltrim( str_replace( $base, '', $path ), '/' );
-        $stem_key = $this->stem_key( $relative );
-
-        // Without an index, fall back to a single targeted lookup. This path is only
-        // used by diagnostics; cleanup_orphans() always passes a prebuilt index.
-        if ( ! is_array( $index ) ) {
-            $index = $this->build_stem_index();
-        }
-
-        if ( ! isset( $index[ $stem_key ] ) ) {
-            return true; // Nothing references this stem: orphan.
-        }
-
-        foreach ( $index[ $stem_key ] as $mime ) {
-            if ( 'image/webp' !== $mime && in_array( $mime, self::SUPPORTED_MIMES, true ) ) {
-                return true; // Still needed by a not-yet-converted attachment.
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * Reduces an uploads-relative path to the key that identifies its owner.
-     *
-     * Delegates to the queue on purpose. The rule also decides which files a
-     * verified purge is allowed to delete, and two implementations of "what
-     * counts as the same image" would eventually disagree. The disagreement
-     * would not look like a disagreement either: it would look like a deleted
-     * file that a post still points at.
-     *
-     * @param string $relative Uploads-relative path.
-     * @return string
-     */
-    private function stem_key( $relative ) {
-        $this->boot_queue();
-
-        return WP_Image_WebP_Converter_Queue::stem_of( $relative );
-    }
-
-    /**
-     * Builds a stem => MIME map for every attachment in one query.
-     *
-     * The previous implementation queried per candidate file, which made cleanup
-     * cost scale linearly with the number of files on disk (142 files => 142 queries).
-     * One query plus in-memory matching keeps it flat.
-     *
-     * @return array<string, string[]>
-     */
-    private function build_stem_index() {
-        global $wpdb;
-
-        $rows = $wpdb->get_results(
-            "SELECT m.meta_value AS path, p.post_mime_type AS mime
-             FROM {$wpdb->postmeta} m
-             INNER JOIN {$wpdb->posts} p ON p.ID = m.post_id
-             WHERE m.meta_key = '_wp_attached_file'
-               AND p.post_type = 'attachment'",
-            ARRAY_A
-        );
-
-        $index = array();
-        foreach ( (array) $rows as $row ) {
-            if ( empty( $row['path'] ) ) {
-                continue;
-            }
-            $key = $this->stem_key( $row['path'] );
-            if ( ! isset( $index[ $key ] ) ) {
-                $index[ $key ] = array();
-            }
-            $index[ $key ][] = $row['mime'];
-        }
-
-        return $index;
     }
 
     /* ------------------------------------------------------------------ */
@@ -2602,11 +2525,17 @@ class WP_Image_WebP_Converter {
         $uploads = wp_upload_dir();
         $webp    = preg_replace( '/\.(jpe?g|png|gif)$/i', '.webp', $relative );
 
-        if ( file_exists( trailingslashit( $uploads['basedir'] ) . $webp ) ) {
-            return trailingslashit( $uploads['baseurl'] ) . $webp;
+        // Only a rescue for a missing original, and only for a WebP nobody else owns.
+        if ( file_exists( trailingslashit( $uploads['basedir'] ) . $relative ) || ! file_exists( trailingslashit( $uploads['basedir'] ) . $webp ) ) {
+            return $url;
         }
 
-        return $url;
+        // Last, because it is the query: only reached for a missing original with a WebP.
+        if ( $this->webp_owned_by_other( $webp, $post_id ) ) {
+            return $url;
+        }
+
+        return trailingslashit( $uploads['baseurl'] ) . $webp;
     }
 }
 
@@ -2681,7 +2610,7 @@ function wp_image_webp_converter_deactivate() {
     }
 
     update_option( WP_Image_WebP_Converter::OPTION_ACTIVE, 0 );
-    delete_transient( WP_Image_WebP_Converter::LOCK_TRANSIENT );
+    delete_option( WP_Image_WebP_Converter::LOCK_NAME . '.lock' );
 
     // Same treatment for the rewrite queue: queued work and history are kept so
     // the run resumes on reactivation, but nothing fires while deactivated.
@@ -2692,6 +2621,6 @@ function wp_image_webp_converter_deactivate() {
     }
 
     update_option( WP_Image_WebP_Converter_Queue::OPTION_WORKING, 0 );
-    delete_transient( WP_Image_WebP_Converter_Queue::LOCK_TRANSIENT );
+    delete_option( WP_Image_WebP_Converter_Queue::LOCK_NAME . '.lock' );
 }
 register_deactivation_hook( __FILE__, 'wp_image_webp_converter_deactivate' );
