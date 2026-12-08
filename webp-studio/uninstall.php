@@ -28,6 +28,7 @@ foreach ( $wcfn_options as $wcfn_option ) {
 }
 
 delete_transient( 'wp_image_webp_converter_batch_lock' );
+delete_option( 'wp_image_webp_converter_batch_lock.lock' );
 
 $wcfn_scheduled = wp_next_scheduled( 'wp_image_webp_converter_batch' );
 while ( $wcfn_scheduled ) {
@@ -47,6 +48,7 @@ $wcfn_queue_options = array(
     'wp_image_webp_converter_queue_enqueued',
     'wp_image_webp_converter_queue_updated_at',
     'wp_image_webp_converter_queue_replacements',
+    'wp_image_webp_converter_queue_purge_cursor',
 );
 
 foreach ( $wcfn_queue_options as $wcfn_queue_option ) {
@@ -54,6 +56,7 @@ foreach ( $wcfn_queue_options as $wcfn_queue_option ) {
 }
 
 delete_transient( 'wp_image_webp_converter_queue_lock' );
+delete_option( 'wp_image_webp_converter_queue_lock.lock' );
 
 $wcfn_queue_scheduled = wp_next_scheduled( 'wp_image_webp_converter_queue_batch' );
 while ( $wcfn_queue_scheduled ) {
@@ -75,9 +78,14 @@ $wpdb->query( "DROP TABLE IF EXISTS {$wpdb->prefix}webp_log" );
 $wpdb->query( "DROP TABLE IF EXISTS {$wpdb->prefix}webp_queue" );
 $wpdb->query( "DROP TABLE IF EXISTS {$wpdb->prefix}webp_refs" );
 
-// Drop the per-attachment marker. This is plugin bookkeeping only; the image files
-// and all other attachment metadata are left alone.
-$wpdb->query( "DELETE FROM {$wpdb->postmeta} WHERE meta_key = '_wp_image_webp_converted'" );
+// Per-attachment conversion locks.
+$wpdb->query( "DELETE FROM {$wpdb->options} WHERE option_name LIKE 'wp\\_image\\_webp\\_converter\\_convert\\_%.lock'" );
+
+// Drop the per-attachment markers and the pending purges. This is plugin bookkeeping
+// only; the image files and all other attachment metadata are left alone.
+//
+// _wps_source_file is kept on purpose: a reinstall needs it to map renamed files.
+$wpdb->query( "DELETE FROM {$wpdb->postmeta} WHERE meta_key IN ('_wp_image_webp_converted', '_wps_pending_purge', '_wps_purge_state')" );
 
 // Remove the plugin's own generated artifacts. These were created by this plugin, so
 // they are safe to delete. No user content is touched.

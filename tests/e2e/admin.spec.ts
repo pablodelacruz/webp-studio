@@ -149,23 +149,18 @@ test.describe('settings screen', () => {
     await loginAsAdmin(page);
 
     const status = page.locator('[data-preview="status"]');
-    await expect(status).toBeVisible();
+    const image = page.locator('[data-preview="image"]');
 
-    // The first render re-encodes the plugin sample at the stored quality.
-    await expect(status).not.toHaveText('', { timeout: 30_000 });
-    await expect(status).not.toHaveText(/no se pudo generar/i, { timeout: 30_000 });
+    // The status text ("generating") is transient and the cached server answer can
+    // beat the assertion, so wait for the result: the image src carries the cache-buster.
+    await expect(image).toHaveAttribute('src', /\.webp\?t=\d+/, { timeout: 30_000 });
+    await expect(status).not.toHaveText(/no se pudo generar/i);
 
-    await expect(page.locator('[data-preview="image"]')).toHaveAttribute('src', /\.webp/);
-
-    // Moving the slider triggers a debounced re-preview. The admin script waits 350ms
-    // before requesting it (schedulePreview in webp-studio-admin.js), so waiting on a
-    // fixed 2500ms was both slower than necessary and unreliable: a loaded CI runner
-    // can exceed it. The cache-buster on the src is the observable effect, and
-    // toHaveAttribute already retries until it matches or the timeout expires.
+    // Moving the slider triggers a debounced re-preview (350ms, schedulePreview in
+    // webp-studio-admin.js). The server names the file q<quality>.webp (ajax_preview),
+    // so the src changing to q45 proves the new quality was requested and rendered.
     await page.getByRole('slider', { name: LABELS.qualitySlider }).fill('45');
-    await expect(page.locator('[data-preview="image"]')).toHaveAttribute('src', /\?t=\d+/, {
-      timeout: 15_000,
-    });
+    await expect(image).toHaveAttribute('src', /q45\.webp\?t=\d+/, { timeout: 15_000 });
   });
 
   test('the status AJAX endpoint answers for an administrator', async ({ page }) => {

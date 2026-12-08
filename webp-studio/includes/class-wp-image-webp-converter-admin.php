@@ -182,7 +182,6 @@ class WP_Image_WebP_Converter_Admin {
             'confirmConvert'       => __( 'Se convertirán %d imágenes con la configuración guardada.', 'webp-studio' ),
             'confirmIrreversible'  => __( 'La operación eliminará los originales de forma permanente. Confirma que tienes una copia de seguridad.', 'webp-studio' ),
             'confirmQuality'       => __( 'Calidad guardada: %d.', 'webp-studio' ),
-            'confirmDeleteOrphans' => __( 'Se eliminarán archivos de forma permanente. Esta acción no se puede deshacer. ¿Continuar?', 'webp-studio' ),
             'confirmClearLog'      => __( 'Se vaciará el registro de actividad. ¿Continuar?', 'webp-studio' ),
             'unsavedChanges'       => __( 'Tienes cambios sin guardar. La conversión usará la configuración guardada, no estos valores.', 'webp-studio' ),
             'enabled'              => __( 'Activado', 'webp-studio' ),
@@ -205,6 +204,7 @@ class WP_Image_WebP_Converter_Admin {
                 'post'     => __( 'entradas', 'webp-studio' ),
                 'postmeta' => __( 'campos personalizados', 'webp-studio' ),
                 'option'   => __( 'opciones', 'webp-studio' ),
+                'refs'     => __( 'referencias', 'webp-studio' ),
                 'done'     => __( 'escaneo completado', 'webp-studio' ),
             ),
         );
@@ -443,13 +443,13 @@ class WP_Image_WebP_Converter_Admin {
         echo '</div>';
 
         printf(
-            '<div class="wps-coverage"><div class="wps-coverage__fill%s" style="width:%1$d%%"></div></div>',
+            '<div class="wps-coverage"><div class="wps-coverage__fill%2$s" style="width:%1$d%%"></div></div>',
             $percent,
             $percent >= 100 ? ' is-complete' : ''
         );
 
         printf(
-            '<div class="wps-summary__line"><span>%s</span><span class="wps-summary__percent">%1$d%%</span></div>',
+            '<div class="wps-summary__line"><span>%1$s</span><span class="wps-summary__percent">%2$d%%</span></div>',
             esc_html__( 'de la biblioteca está en WebP', 'webp-studio' ),
             $percent
         );
@@ -558,8 +558,6 @@ class WP_Image_WebP_Converter_Admin {
 
                         <?php $this->render_preview(); ?>
                     </div>
-
-                    <?php $this->render_orphans(); ?>
                 </div>
 
                 <!-- Biblioteca -->
@@ -871,7 +869,7 @@ class WP_Image_WebP_Converter_Admin {
                 </div>
                 <div class="wps-metric">
                     <span class="wps-metric__value" data-queue="purge-waiting"><?php echo esc_html( (int) $purge['waiting'] ); ?></span>
-                    <span class="wps-metric__label"><?php esc_html_e( 'En espera porque se siguen usando', 'webp-studio' ); ?></span>
+                    <span class="wps-metric__label"><?php esc_html_e( 'En espera (en uso, compartidos o sin WebP)', 'webp-studio' ); ?></span>
                 </div>
                 <div class="wps-metric">
                     <span class="wps-metric__value" data-queue="purge-deleted"><?php echo esc_html( isset( $state['purgeLogTotal'] ) ? (int) $state['purgeLogTotal'] : 0 ); ?></span>
@@ -1003,6 +1001,7 @@ class WP_Image_WebP_Converter_Admin {
             'post'     => __( 'entradas', 'webp-studio' ),
             'postmeta' => __( 'campos personalizados', 'webp-studio' ),
             'option'   => __( 'opciones', 'webp-studio' ),
+            'refs'     => __( 'referencias', 'webp-studio' ),
             'done'     => __( 'terminado', 'webp-studio' ),
         );
 
@@ -1034,44 +1033,12 @@ class WP_Image_WebP_Converter_Admin {
             'rolled_back'       => __( 'Deshechas manualmente', 'webp-studio' ),
             'log_failed'        => __( 'No se pudo guardar el valor anterior', 'webp-studio' ),
             'write_failed'      => __( 'No se pudo escribir el nuevo valor', 'webp-studio' ),
+            'content_changed'   => __( 'El contenido cambió mientras se reescribía', 'webp-studio' ),
+            'ambiguous_owner'   => __( 'Varios adjuntos reclaman el mismo archivo', 'webp-studio' ),
         );
 
         $reason = (string) $reason;
 
         return isset( $labels[ $reason ] ) ? $labels[ $reason ] : $reason;
-    }
-
-    /**
-     * Orphan review panel.
-     */
-    private function render_orphans() {
-        ?>
-        <div class="wps-card">
-            <h2><?php esc_html_e( 'Miniaturas huérfanas', 'webp-studio' ); ?></h2>
-            <p class="wps-card__hint">
-                <?php esc_html_e( 'Archivos de imágenes que ya no referencia ningún adjunto. Revisa la lista antes de eliminar nada.', 'webp-studio' ); ?>
-            </p>
-
-            <div class="wps-actions" style="margin-top:0">
-                <button type="button" class="wps-btn" data-action="review-orphans">
-                    <?php esc_html_e( 'Revisar archivos', 'webp-studio' ); ?>
-                </button>
-            </div>
-
-            <p class="wps-feedback" data-orphans="result" role="status"></p>
-
-            <div data-panel="orphans" style="display:none">
-                <ul class="wps-card__hint" data-orphans="list" style="max-height:200px;overflow:auto"></ul>
-                <div class="wps-actions">
-                    <button type="button" class="wps-btn wps-btn--danger" data-action="delete-orphans" disabled>
-                        <?php esc_html_e( 'Eliminar los archivos listados', 'webp-studio' ); ?>
-                    </button>
-                    <button type="button" class="wps-btn" data-action="cancel-orphans">
-                        <?php esc_html_e( 'Cancelar', 'webp-studio' ); ?>
-                    </button>
-                </div>
-            </div>
-        </div>
-        <?php
     }
 }

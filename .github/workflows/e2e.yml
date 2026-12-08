@@ -130,6 +130,17 @@ jobs:
           wp plugin activate webp-studio --path="$WP_ROOT"
           wp plugin list --path="$WP_ROOT"
 
+      - name: PHP suites
+        # wp eval-file exits non-zero when a suite calls exit(1), so a failing assertion
+        # fails the job before the browser suite starts. The suites clean up after
+        # themselves and use user 1, which core install made the administrator.
+        run: |
+          set -euo pipefail
+          for suite in verify-runtime smoke-rewrite-queue regression-data-loss; do
+            echo "== ${suite} =="
+            wp eval-file "$GITHUB_WORKSPACE/webp-studio/tests/${suite}.php" --path="$WP_ROOT"
+          done
+
       - name: Start PHP built-in server
         run: |
           # PHP_CLI_SERVER_WORKERS is required: the built-in server is single-threaded by

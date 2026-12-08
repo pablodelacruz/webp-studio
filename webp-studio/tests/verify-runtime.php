@@ -85,8 +85,7 @@ wps_check( 'quality slider', false !== strpos( $html, 'data-control="quality-sli
 wps_check( 'quality number input', false !== strpos( $html, 'data-control="quality-number"' ) );
 wps_check( 'quality presets', false !== strpos( $html, 'data-preset=' ) );
 wps_check( 'preview markup', false !== strpos( $html, 'data-preview="figure"' ) );
-wps_check( 'orphan review', false !== strpos( $html, 'data-action="review-orphans"' ) );
-wps_check( 'orphan delete', false !== strpos( $html, 'data-action="delete-orphans"' ) );
+wps_check( 'orphan tool is gone', false === strpos( $html, 'orphans' ) );
 wps_check( 'aria-live region', false !== strpos( $html, 'aria-live' ) );
 wps_check( 'unsaved-changes marker', false !== strpos( $html, 'data-role="dirty"' ) );
 
@@ -558,9 +557,9 @@ wps_check(
 );
 
 // The lock must keep a second concurrent run out.
-set_transient( WP_Image_WebP_Converter_Queue::LOCK_TRANSIENT, time(), 60 );
+$queue->acquire_lock();
 $blocked = $queue->process( array( 'budget' => 1 ) );
-delete_transient( WP_Image_WebP_Converter_Queue::LOCK_TRANSIENT );
+$queue->release_lock();
 
 wps_check( 'lock blocks a concurrent run', 'locked' === $blocked['reason'], $blocked['reason'] );
 
@@ -638,22 +637,6 @@ wps_check(
 );
 wps_check( 'empty input yields no stem', '' === WP_Image_WebP_Converter_Queue::stem_of( '' ) );
 
-// The orphan sweep in the engine uses its own key. If the two disagreed, the
-// purge and the orphan cleaner would have opposite ideas about which files
-// belong to one image, and only one of them would be right.
-$engine_stem = ( new ReflectionClass( $plugin ) )->getMethod( 'stem_key' );
-$engine_stem->setAccessible( true );
-
-$stem_agree = true;
-
-foreach ( array( '2024/03/foto.jpg', '2024/03/foto-300x200.jpg', '2024/03/foto-scaled.webp', 'foto.png' ) as $path ) {
-    if ( $engine_stem->invoke( $plugin, $path ) !== WP_Image_WebP_Converter_Queue::stem_of( $path ) ) {
-        $stem_agree = false;
-    }
-}
-
-wps_check( 'engine and queue agree on the stem', $stem_agree, 'one implementation, two callers' );
-
 echo "\n== Verified purge: fixtures ==\n";
 
 /**
@@ -691,6 +674,7 @@ function wps_set_refs_state( $complete, $options = true, $error = '', $age = 0 )
     $state['refs_error']    = (string) $error;
     $state['refs_at']       = wps_local_mysql( (int) $age );
     $state['refs_blocked']  = '';
+    $state['refs_version']  = WP_Image_WebP_Converter_Queue::REFS_VERSION;
 
     update_option( WP_Image_WebP_Converter_Queue::OPTION_SCAN, $state, false );
 }
