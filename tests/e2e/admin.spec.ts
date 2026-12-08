@@ -3,11 +3,13 @@ import {
   AJAX_ACTIONS,
   LABELS,
   OPTION_FIELD,
+  SETTINGS_PATH,
   ajaxPost,
   collectPageErrors,
   loginAsAdmin,
   readNonce,
   requireSite,
+  wpCli,
 } from './helpers';
 
 /**
@@ -21,13 +23,20 @@ test.beforeEach(async ({ page }) => {
   await requireSite();
 });
 
+const SAVED = /settings saved|ajustes guardados/i;
+
+async function save(page: import('@playwright/test').Page): Promise<void> {
+  await page.getByRole('button', { name: /^guardar ajustes/i }).click();
+  await expect(page.locator('#setting-error-settings_updated')).toContainText(SAVED);
+}
+
 test.describe('settings screen', () => {
   test('an administrator can sign in and reach the settings page', async ({ page }) => {
     await loginAsAdmin(page);
 
     await expect(page).toHaveURL(/page=webp-studio/);
     await expect(page.getByRole('tablist')).toBeVisible();
-    await expect(page.getByRole('tab', { name: /configuraci/i })).toBeVisible();
+    await expect(page.getByRole('tab', { name: /ajustes/i })).toBeVisible();
     await expect(page.locator('#wpadminbar')).toBeAttached();
   });
 
@@ -35,8 +44,8 @@ test.describe('settings screen', () => {
     await loginAsAdmin(page);
 
     // Registered setting fields. process_existing and activity_log are deliberately
-    // absent: the plugin retired the former and toggles the latter from the diagnostics
-    // card via AJAX, so a form control for them would be a bug.
+    // absent: the plugin retired the former and toggles the latter from the activity
+    // tab via AJAX, so a form control for them would be a bug.
     await expect(page.getByLabel(LABELS.enabledCheckbox, { exact: true })).toBeAttached();
     await expect(page.getByRole('slider', { name: LABELS.qualitySlider })).toBeVisible();
     await expect(page.getByLabel(LABELS.qualityNumber)).toBeVisible();
@@ -52,8 +61,9 @@ test.describe('settings screen', () => {
     const sliderValue = await slider.inputValue();
     await expect(number).toHaveValue(sliderValue);
 
-    // The quality value is rendered escaped inside <output>.
-    await expect(page.locator('[data-control="quality-value"]')).toHaveText(sliderValue);
+    // Quality tops out at 95 (100 makes ImageMagick write lossless WebP).
+    await expect(slider).toHaveAttribute('max', '95');
+    await expect(page.getByLabel(LABELS.maxSize)).toHaveAttribute('name', `${OPTION_FIELD}[max_size]`);
 
     // Exactly one originals radio is checked.
     await expect(page.locator('input[name$="[delete_original]"]:checked')).toHaveCount(1);
@@ -128,7 +138,7 @@ test.describe('settings screen', () => {
     await expect(page.getByRole('tablist')).toBeVisible();
 
     // Visit every tab: each panel mounts markup and bindings on show.
-    for (const name of [/biblioteca/i, /diagn/i, /configuraci/i]) {
+    for (const name of [/biblioteca/i, /actividad/i, /ajustes/i]) {
       const tab = page.getByRole('tab', { name });
       await tab.click();
 
@@ -172,5 +182,209 @@ test.describe('settings screen', () => {
     expect(result.status).toBe(200);
     expect(result.json?.success).toBe(true);
     expect(result.json?.data).toBeTruthy();
+  });
+
+  test('the maximum size persists across a reload and its presets follow the value', async ({ page }) => {
+    await loginAsAdmin(page);
+
+    const size = page.getByLabel(LABELS.maxSize);
+    const original = await size.inputValue();
+    const target = original === '1200' ? '2048' : '1200';
+
+    await page.getByRole('button', { name: target, exact: true }).click();
+    await expect(size).toHaveValue(target);
+    await expect(page.getByRole('button', { name: target, exact: true })).toHaveAttribute('aria-pressed', 'true');
+    await save(page);
+
+    await page.reload();
+    await expect(page.getByLabel(LABELS.maxSize)).toHaveValue(target);
+
+    await page.getByLabel(LABELS.maxSize).fill(original);
+    await save(page);
+  });
+
+  test('a maximum size between 1 and 319 is raised to 320, as the server does', async ({ page }) => {
+    await loginAsAdmin(page);
+
+    const size = page.getByLabel(LABELS.maxSize);
+    await size.fill('100');
+    await size.blur();
+    await expect(size).toHaveValue('320');
+  });
+
+  test('quality cannot be raised above 95', async ({ page }) => {
+    await loginAsAdmin(page);
+
+    const number = page.getByLabel(LABELS.qualityNumber);
+    await number.fill('120');
+    await number.blur();
+    await expect(number).toHaveValue('95');
+    await expect(page.getByRole('slider', { name: LABELS.qualitySlider })).toHaveValue('95');
+    await expect(page.getByRole('button', { name: /^máxima/i })).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  test('typing in the quality field is not rewritten keystroke by keystroke', async ({ page }) => {
+    await loginAsAdmin(page);
+
+    const number = page.getByLabel(LABELS.qualityNumber);
+    const slider = page.getByRole('slider', { name: LABELS.qualitySlider });
+
+    await number.click();
+    await page.keyboard.press('Control+A');
+    await page.keyboard.press('Backspace');
+    await expect(number).toHaveValue('');
+
+    await page.keyboard.type('7');
+    await expect(number).toHaveValue('7');
+    await page.keyboard.type('2');
+    await expect(number).toHaveValue('72');
+    await expect(slider).toHaveValue('72');
+
+    // Out-of-range typing is left alone until the field is left, then normalised.
+    await page.keyboard.type('9');
+    await expect(number).toHaveValue('729');
+    await number.blur();
+    await expect(number).toHaveValue('95');
+  });
+
+  test('the deletion warning follows the originals radio', async ({ page }) => {
+    await loginAsAdmin(page);
+
+    const warning = page.locator('#wps-originals-warning');
+
+    await page.getByRole('radio', { name: LABELS.originalsDelete }).check();
+    await expect(warning).toBeVisible();
+
+    await page.getByRole('radio', { name: LABELS.originalsKeep }).check();
+    await expect(warning).toBeHidden();
+  });
+
+  test('Biblioteca shows one summary and four numbered steps', async ({ page }) => {
+    await loginAsAdmin(page);
+    await page.getByRole('tab', { name: /biblioteca/i }).click();
+
+    const panel = page.locator('#wps-panel-library');
+    await expect(panel.locator('[data-metric]')).toHaveCount(3);
+    await expect(panel.getByRole('heading', { level: 2 })).toHaveText([
+      'Tu biblioteca',
+      '1. Convertir a WebP',
+      '2. Aligerar WebP pesados',
+      '3. Actualizar enlaces',
+      '4. Liberar espacio',
+    ]);
+    await expect(panel.locator('.wps-step')).toHaveCount(4);
+
+    // The summary exists on this tab only.
+    await expect(page.locator('[data-metric="total"]')).toHaveCount(1);
+  });
+
+  test('no counter on any tab is labelled just "Pendientes"', async ({ page }) => {
+    await loginAsAdmin(page);
+
+    for (const name of [/biblioteca/i, /actividad/i, /ajustes/i]) {
+      await page.getByRole('tab', { name }).click();
+      await expect(page.getByText('Pendientes', { exact: true })).toHaveCount(0);
+    }
+  });
+
+  test('the irreversible history confirmation is closed at load and opens only from its own button', async ({ page }) => {
+    const queueStatus = page.waitForResponse(
+      (r) => (r.request().postData() ?? '').includes(AJAX_ACTIONS.queueStatus),
+      { timeout: 30_000 },
+    );
+    await loginAsAdmin(page);
+    await queueStatus;
+
+    const confirm = page.locator('[data-queue="purge"]');
+    await expect(confirm).toBeHidden();
+    await expect(confirm).toHaveJSProperty('hidden', true);
+  });
+
+  test('the activity toggle persists after a reload', async ({ page }) => {
+    await loginAsAdmin(page);
+    await page.getByRole('tab', { name: /actividad/i }).click();
+
+    const toggle = page.getByRole('checkbox', { name: /registrar también las conversiones correctas/i });
+    const before = await toggle.isChecked();
+
+    await toggle.click();
+    await expect(page.locator('[data-feedback="activity"]')).toContainText(/registro de actividad/i);
+    expect(await toggle.isChecked()).toBe(!before);
+
+    await page.goto(SETTINGS_PATH);
+    await page.getByRole('tab', { name: /actividad/i }).click();
+    expect(await page.getByRole('checkbox', { name: /registrar también/i }).isChecked()).toBe(!before);
+
+    // Put it back.
+    await page.getByRole('checkbox', { name: /registrar también/i }).click();
+    await expect(page.locator('[data-feedback="activity"]')).toContainText(/registro de actividad/i);
+  });
+
+  test('no tab overflows horizontally at 375px', async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 800 });
+    await loginAsAdmin(page);
+
+    for (const name of [/ajustes/i, /biblioteca/i, /actividad/i]) {
+      await page.getByRole('tab', { name }).click();
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      );
+      expect(overflow, `the ${name} tab must fit in 375px`).toBeLessThanOrEqual(0);
+    }
+  });
+
+  test('lightening: runs end to end, keeps the URL and can be undone', async ({ page }) => {
+    test.setTimeout(180_000);
+
+    // A lossless WebP of about 1 MB, made with GD, imported as a real attachment.
+    const seed = wpCli([
+      'eval',
+      // The plugin's upload hook is removed while seeding: it would otherwise lighten
+      // the file as soon as it is registered, and there would be nothing left to run.
+      `remove_all_actions( 'add_attachment' ); remove_all_actions( 'shutdown' );
+       $im = imagecreatetruecolor( 900, 700 ); mt_srand( 9 );
+       for ( $y = 0; $y < 700; $y++ ) { for ( $x = 0; $x < 900; $x++ ) {
+         imagesetpixel( $im, $x, $y, ( min( 255, (int) ( $x / 4 ) + mt_rand( 0, 25 ) ) << 16 ) | ( min( 255, (int) ( $y / 3 ) + mt_rand( 0, 25 ) ) << 8 ) | mt_rand( 90, 130 ) );
+       } }
+       require_once ABSPATH . 'wp-admin/includes/image.php';
+       $up = wp_upload_dir(); $file = $up['path'] . '/e2e-lighten-' . time() . '.webp';
+       imagewebp( $im, $file, IMG_WEBP_LOSSLESS );
+       $id = wp_insert_attachment( array( 'post_mime_type' => 'image/webp', 'post_title' => 'e2e lighten', 'post_status' => 'inherit' ), $file );
+       wp_update_attachment_metadata( $id, wp_generate_attachment_metadata( $id, $file ) );
+       foreach ( glob( dirname( $file ) . '/e2e-lighten-*' ) as $f ) { @chmod( $f, 0666 ); }
+       echo $id . '|' . wp_get_attachment_url( $id );`,
+    ]);
+    test.skip(!seed || !/^\d+\|http/.test(seed.trim().split('\n').pop() ?? ''), 'needs wp-cli and GD with lossless WebP');
+
+    const [id, url] = seed!.trim().split('\n').pop()!.split('|');
+
+    try {
+      const weight = async () => (await page.request.get(`${url}?t=${Date.now()}`)).body().then((b) => b.length);
+      const before = await weight();
+      expect(before).toBeGreaterThan(51200);
+
+      await loginAsAdmin(page);
+      await page.getByRole('tab', { name: /biblioteca/i }).click();
+      await page.getByRole('button', { name: /revisar y aligerar/i }).click();
+
+      // A copy exists only once a batch has run (the "Terminado" text may be left over
+      // from an earlier job), and the job is over when the text says so again.
+      await expect(page.locator('[data-lighten="backups"]')).not.toHaveText(/no hay copias/i, { timeout: 150_000 });
+      await expect(page.locator('[data-lighten="text"]')).toContainText(/terminado/i, { timeout: 150_000 });
+
+      const lighter = await weight();
+      expect(lighter, 'the lightened file must weigh clearly less').toBeLessThan(before * 0.9);
+      expect(wpCli(['eval', `echo wp_get_attachment_url( ${id} );`])?.trim(), 'the URL must not change').toBe(url);
+
+      // Undo: confirm the dialog, wait until no copy is left.
+      page.once('dialog', (dialog) => dialog.accept());
+      await page.getByText('Deshacer', { exact: true }).click();
+      await page.getByRole('button', { name: /deshacer \(restaurar/i }).click();
+      await expect(page.locator('[data-lighten="backups"]')).toHaveText(/no hay copias/i, { timeout: 60_000 });
+
+      expect(await weight(), 'undo must give back the original bytes').toBe(before);
+    } finally {
+      wpCli(['post', 'delete', id, '--force']);
+    }
   });
 });

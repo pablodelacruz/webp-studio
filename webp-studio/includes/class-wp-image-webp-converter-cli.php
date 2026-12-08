@@ -992,3 +992,243 @@ class WP_Image_WebP_Converter_CLI_Run extends WP_Image_WebP_Converter_CLI_Base {
         }
     }
 }
+
+/**
+ * Lightens WebP files that already exist, and undoes it.
+ *
+ * @package WebP_Studio
+ */
+class WP_Image_WebP_Converter_CLI_Lighten extends WP_Image_WebP_Converter_CLI_Base {
+    /** Seconds one command may work: CLI has no web server timeout to respect. */
+    const CLI_BUDGET = 20.0;
+
+    /**
+     * Starts a job over every WebP attachment, newest first. Does not do the work.
+     *
+     * @subcommand start
+     *
+     * @param array $args       Positional arguments.
+     * @param array $assoc_args Associative arguments.
+     */
+    public function start( $args, $assoc_args ) {
+        $lighten = $this->plugin->lighten();
+        $state   = $lighten->start();
+
+        if ( is_wp_error( $state ) ) {
+            $this->fail( $state, 'lighten start' );
+        }
+
+        WP_CLI::success(
+            sprintf(
+                /* translators: %d: number of WebP images. */
+                __( 'Aligerado iniciado: %d imágenes WebP por revisar. Usa "wp webp-studio lighten batch" para avanzar sin esperar al cron.', 'webp-studio' ),
+                (int) $state['total']
+            )
+        );
+    }
+
+    /**
+     * Works on the job for the given time.
+     *
+     * ## OPTIONS
+     *
+     * [--budget=<seconds>]
+     * : Time budget for this call.
+     * ---
+     * default: 20
+     * ---
+     *
+     * @subcommand batch
+     *
+     * @param array $args       Positional arguments.
+     * @param array $assoc_args Associative arguments.
+     */
+    public function batch( $args, $assoc_args ) {
+        $lighten = $this->plugin->lighten();
+
+        if ( ! $lighten->is_active() ) {
+            WP_CLI::warning( __( 'No hay ningún aligerado activo. Usa "wp webp-studio lighten start" antes.', 'webp-studio' ) );
+            return;
+        }
+
+        $result = $lighten->process( array( 'budget' => $this->float_flag( $assoc_args, 'budget', self::CLI_BUDGET ) ) );
+
+        if ( 'locked' === $result['reason'] ) {
+            WP_CLI::warning( __( 'Ya hay otra ejecución en curso.', 'webp-studio' ) );
+            return;
+        }
+
+        WP_CLI::success(
+            sprintf(
+                /* translators: 1: checked, 2: lightened, 3: bytes saved. */
+                __( 'Revisadas %1$d imágenes, %2$d aligeradas (%3$s recuperados).', 'webp-studio' ),
+                (int) $result['processed'],
+                (int) $result['lightened'],
+                size_format( (int) $result['saved'] )
+            )
+        );
+
+        WP_CLI::log( $result['finished'] ? __( 'El aligerado ha terminado.', 'webp-studio' ) : __( 'Quedan imágenes: vuelve a ejecutarlo.', 'webp-studio' ) );
+    }
+
+    /**
+     * Shows the job and the backups.
+     *
+     * ## OPTIONS
+     *
+     * [--format=<format>]
+     * : Render output in a particular format.
+     * ---
+     * default: table
+     * options:
+     *   - table
+     *   - json
+     *   - csv
+     *   - yaml
+     *   - count
+     * ---
+     *
+     * @subcommand status
+     *
+     * @param array $args       Positional arguments.
+     * @param array $assoc_args Associative arguments.
+     */
+    public function status( $args, $assoc_args ) {
+        $data = $this->plugin->lighten()->get_progress();
+
+        if ( 'json' === $this->format( $assoc_args ) ) {
+            WP_CLI::line( (string) wp_json_encode( $data ) );
+            return;
+        }
+
+        $this->render( $data, array_keys( $data ), $assoc_args );
+    }
+
+    /**
+     * Restores the main files from their backups.
+     *
+     * ## OPTIONS
+     *
+     * [--budget=<seconds>]
+     * : Time budget for this call.
+     * ---
+     * default: 20
+     * ---
+     *
+     * @subcommand restore
+     *
+     * @param array $args       Positional arguments.
+     * @param array $assoc_args Associative arguments.
+     */
+    public function restore( $args, $assoc_args ) {
+        $result = $this->plugin->lighten()->restore_all( $this->float_flag( $assoc_args, 'budget', self::CLI_BUDGET ) );
+
+        $message = sprintf(
+            /* translators: 1: restored, 2: failed, 3: remaining. */
+            __( 'Restauradas %1$d imágenes, %2$d con error, %3$d por restaurar.', 'webp-studio' ),
+            (int) $result['restored'],
+            (int) $result['failed'],
+            (int) $result['remaining']
+        );
+
+        if ( 'active' === $result['reason'] ) {
+            WP_CLI::error( __( 'Hay un aligerado en curso. No se restaura nada hasta que termine o se detenga.', 'webp-studio' ) );
+        }
+
+        $this->report( $result, $message );
+    }
+
+    /**
+     * Deletes the backups. Irreversible: the lightened files become the only copy.
+     *
+     * ## OPTIONS
+     *
+     * [--budget=<seconds>]
+     * : Time budget for this call.
+     * ---
+     * default: 20
+     * ---
+     *
+     * [--yes]
+     * : Answer yes to all prompts.
+     *
+     * @subcommand purge-backups
+     *
+     * @param array $args       Positional arguments.
+     * @param array $assoc_args Associative arguments.
+     */
+    public function purge_backups( $args, $assoc_args ) {
+        WP_CLI::confirm(
+            __( 'Se borrarán las copias de los WebP aligerados. Después no se podrán restaurar.', 'webp-studio' ),
+            $assoc_args
+        );
+
+        $result = $this->plugin->lighten()->purge_backups( $this->float_flag( $assoc_args, 'budget', self::CLI_BUDGET ) );
+
+        if ( 'active' === $result['reason'] ) {
+            WP_CLI::error( __( 'Hay un aligerado en curso. No se borra nada hasta que termine o se detenga.', 'webp-studio' ) );
+        }
+
+        $this->report(
+            $result,
+            sprintf(
+                /* translators: 1: deleted, 2: failed, 3: remaining. */
+                __( 'Borradas %1$d copias, %2$d con error, %3$d por borrar.', 'webp-studio' ),
+                (int) $result['deleted'],
+                (int) $result['failed'],
+                (int) $result['remaining']
+            )
+        );
+    }
+
+    /**
+     * Lightens specific attachments right now, whatever the job is doing.
+     *
+     * ## OPTIONS
+     *
+     * <id>...
+     * : Attachment IDs.
+     *
+     * [--dry-run]
+     * : Report which ones would be touched and change nothing.
+     *
+     * @subcommand image
+     *
+     * @param array $args       Positional arguments.
+     * @param array $assoc_args Associative arguments.
+     */
+    public function image( $args, $assoc_args ) {
+        $lighten = $this->plugin->lighten();
+        $dry_run = $this->flag( $assoc_args, 'dry-run' );
+        $saved   = 0;
+
+        if ( empty( $args ) ) {
+            WP_CLI::error( __( 'Indica al menos un ID de adjunto.', 'webp-studio' ) );
+        }
+
+        foreach ( $args as $id ) {
+            $result = $lighten->lighten_attachment( (int) $id, $dry_run );
+            $saved += (int) $result['saved'];
+
+            WP_CLI::log(
+                sprintf(
+                    '#%d: %s (%s a %s)',
+                    (int) $id,
+                    $result['changed'] ? 'aligerada' : ( '' !== $result['reason'] ? $result['reason'] : 'sin cambios' ),
+                    size_format( (int) $result['before'] ),
+                    size_format( (int) $result['after'] )
+                )
+            );
+        }
+
+        WP_CLI::success(
+            $dry_run
+                ? __( 'Simulación terminada. No se ha escrito nada.', 'webp-studio' )
+                : sprintf(
+                    /* translators: %s: bytes saved. */
+                    __( 'Listo: %s recuperados.', 'webp-studio' ),
+                    size_format( $saved )
+                )
+        );
+    }
+}

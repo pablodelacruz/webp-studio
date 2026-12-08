@@ -4,7 +4,7 @@ Tags: images, webp, performance, optimization, media
 Requires at least: 5.0
 Tested up to: 7.1
 Requires PHP: 7.0
-Stable tag: 2.1.7
+Stable tag: 2.2.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -15,6 +15,20 @@ WebP Studio converts uploaded JPEG, PNG, and GIF images to WebP so WordPress ser
 This plugin converts JPEG, PNG, and GIF images to WebP and updates the attachment record so WordPress treats the attachment as if it had always been WebP.
 
 Existing images are converted **in the background** through WP-Cron, in small batches, so converting a large library never blocks a page load or locks up the admin.
+
+The screen has three tabs. **Ajustes** holds the conversion settings and a live preview. **Biblioteca** walks through four numbered steps: 1. Convertir a WebP, 2. Aligerar WebP pesados, 3. Actualizar enlaces and 4. Liberar espacio (the only step that cannot be undone). **Actividad** shows the log.
+
+= Quality and maximum size =
+
+Quality goes from 0 to 95. 100 is not offered: with ImageMagick it produces a lossless WebP, which for a photo is often several times heavier than the JPEG it came from. A value of 100 saved by an older version is treated as 95. "Recomendada" is 88.
+
+"Tamaño máximo (px)" limits the longest side of the main image. 0 means no limit; otherwise the value is kept between 320 and 10000, and an image is never enlarged. New installs start at 1600; existing installs stay at 0 until someone chooses a value, so updating never shrinks images silently. If a converted WebP does not weigh less than the original, it is discarded and the original keeps being served.
+
+= Lightening existing WebP files =
+
+Step 2 of Biblioteca ("Aligerar WebP pesados") compresses again the WebP files that weigh too much: lossless files and files larger than 50 KB, and, when a maximum size is set, main images whose longest side exceeds it. Names and URLs do not change. Thumbnails keep their dimensions. A file is replaced only if the result is valid and at least 10 % lighter.
+
+Before a main image is replaced, a copy is saved in `uploads/webp-studio-backup/`, and nothing is replaced without it. For many sites that copy is the only full-quality version. "Deshacer" restores every copy; "Borrar copias" (step 4) deletes them, after which the lightening can no longer be undone. Uninstalling the plugin does not delete the copies. The job works from the newest attachment to the oldest, advances while the page is open and keeps going in the background through WP-Cron. WebP files uploaded as such are lightened on upload when automatic conversion is on.
 
 = How upload conversion works =
 
@@ -33,9 +47,11 @@ The plugin therefore **never deletes on the spot**. Removing an original takes f
 1. **Convert.** The WebP and its thumbnails are written and the attachment record is updated. The original stays on disk and is recorded in `_wps_pending_purge`.
 2. **Scan.** The plugin walks the content and records every upload path still referenced. URLs pointing at images hosted somewhere else are left alone; only paths that match a local attachment count.
 3. **Rewrite.** Content is repointed to the WebP version. Serialized values, such as page-builder and custom-field data, are unpacked and repacked rather than string-replaced, because a plain replace silently corrupts them.
-4. **Verify and remove.** Only now, and only with a complete and current index, are the unused originals deleted. Anything the index cannot vouch for is left in place and counted under "en espera".
+4. **Verify and remove.** Only now, and only with a complete and current index, are the unused originals deleted. Anything the index cannot vouch for is left in place and counted under "En espera".
 
-A file is only removed when it belongs to one attachment alone: if another attachment shares its name (`foto.jpg` next to `foto-800x600.jpg`, or `b.jpg` next to `b.png`) or its file, it is kept. After updating from an older version, press "Escanear y encolar" once: the index an older version built is not trusted, and nothing is removed until a new one is complete.
+The background (WP-Cron) removal runs only while "Eliminar después de convertir" is selected. With "Conservar originales" the scheduler never deletes anything: originals are removed only when you press "Comprobar y borrar originales" (or run the WP-CLI command), because that is an explicit order. "Simular" shows what would be removed without deleting.
+
+A file is only removed when it belongs to one attachment alone: if another attachment shares its name (`foto.jpg` next to `foto-800x600.jpg`, or `b.jpg` next to `b.png`) or its file, it is kept. After updating from an older version, press "Buscar enlaces antiguos" once: the index an older version built is not trusted, and nothing is removed until a new one is complete.
 
 If step 2 or 3 has not run, or the index is stale, the removal step reports why and removes nothing. An image that is converted but not yet removable is normal, not an error: it means the site still points at the old file somewhere.
 
@@ -52,7 +68,10 @@ The whole cycle is reversible up to the moment a file is removed. After that it 
 * Serialized data is rewritten safely instead of being corrupted by a string replace
 * Every change is recorded and individually reversible
 * Animated GIFs are left alone rather than silently flattened to a single frame
-* Settings page with quality control, truthful live statistics and an activity log
+* Quality up to 95 and an optional maximum size, with a live preview
+* A converted file that is not lighter than the original is discarded
+* Lightening of heavy WebP files without changing their URLs, with backups and a one-click undo
+* Settings page with truthful live statistics, four numbered steps and an activity log
 * Progress survives an interrupted run and resumes automatically
 * Optional support for rewriting post revisions, off by default
 
@@ -71,7 +90,7 @@ Only when "Eliminar después de convertir" is enabled (the default), and then ne
 
 = Why do converted images still show a pending count to remove? =
 
-Because a converted image whose `.jpg` is still referenced by a post cannot be removed yet. Run the scan and the rewrite from the settings page, then use "Verificar y borrar originales". The counter drops as files are actually removed.
+Because a converted image whose `.jpg` is still referenced by a post cannot be removed yet. Run the scan and the rewrite from the settings page, then use "Comprobar y borrar originales". The "Por borrar" counter drops as files are actually removed.
 
 = Do I have to rewrite post content at all? =
 
@@ -87,7 +106,23 @@ No. Conversion runs in a separate background request via WP-Cron, a few images a
 
 = Will this work with existing images? =
 
-Yes. Open the "Biblioteca" tab and press "Convertir N imágenes". Progress and pending count are shown live on the settings page.
+Yes. Open the "Biblioteca" tab and press "Convertir N imágenes" (step 1). Progress and the count of images "Sin convertir" are shown live on the settings page.
+
+= Why can't I set the quality to 100? =
+
+With ImageMagick, 100 makes WebP lossless, and a lossless photo can weigh several times more than the JPEG. The maximum is 95, which looks the same to the eye and weighs far less.
+
+= What does "Tamaño máximo" do? =
+
+It reduces the longest side of the main image to that many pixels when converting, and in step 2 when lightening. It never enlarges an image. 0 means no limit. Saving the setting does not change images that already exist.
+
+= Is lightening safe? Can I undo it? =
+
+Each main image is copied to `uploads/webp-studio-backup/` before it is replaced, and it is not replaced if the copy cannot be made. "Deshacer" in step 2 puts every image back as it was. The copies are the only full-quality version: if you press "Borrar copias" you cannot undo anymore. Lightening never changes file names or URLs, and it skips animated WebP.
+
+= Does the activity log record everything? =
+
+Warnings and errors are always recorded. Successful conversions and other informational entries are recorded only while "Registrar también las conversiones correctas" is on (or WP_DEBUG is enabled).
 
 = Does the plugin support animated GIFs? =
 
@@ -99,7 +134,7 @@ The original file, its thumbnails, and its metadata are all preserved, and the i
 
 = Where can I see what the plugin did? =
 
-Every conversion and every skipped image is recorded in the activity log on the settings page, with the reason for each skip. The log polls live while a background run is in progress, and can be cleared at any time.
+Skipped images, warnings and errors are always recorded in the Actividad tab, with the reason for each skip. Successful conversions are recorded too when the toggle "Registrar también las conversiones correctas" is on. The log refreshes while a background run is in progress, and can be cleared at any time.
 
 = Is deleting the originals reversible? =
 
@@ -120,6 +155,9 @@ No. Only files with the exact name of the converted image and its sizes are cand
 3. Example of WebP-only files in the uploads directory
 
 == Changelog ==
+
+= 2.2.0 =
+* Added: maximum image size, lightening of existing heavy WebP files with backup and undo, and a simpler admin screen organised by task. Quality is capped at 95 to avoid lossless files, and a WebP that is not smaller than its original is discarded. Originals are only deleted in the background when that option is on. Existing sites keep no size limit until you choose one.
 
 = 2.1.7 =
 * Fixed: originals and images belonging to other attachments could be deleted, images sharing a name could overwrite each other, and undo could discard later edits. Nothing is deleted after upgrading until you run a new scan. The orphan cleanup tool was removed.

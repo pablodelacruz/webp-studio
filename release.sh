@@ -183,6 +183,8 @@ webp-studio/readme.txt
 webp-studio/uninstall.php
 webp-studio/includes/class-wp-image-webp-converter-admin.php
 webp-studio/includes/class-wp-image-webp-converter-queue.php
+webp-studio/includes/class-wp-image-webp-converter-cli.php
+webp-studio/includes/class-wp-image-webp-converter-lighten.php
 webp-studio/assets/css/webp-studio-admin.css
 webp-studio/assets/js/webp-studio-admin.js"
 

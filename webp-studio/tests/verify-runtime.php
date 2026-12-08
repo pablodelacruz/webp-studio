@@ -89,21 +89,17 @@ wps_check( 'orphan tool is gone', false === strpos( $html, 'orphans' ) );
 wps_check( 'aria-live region', false !== strpos( $html, 'aria-live' ) );
 wps_check( 'unsaved-changes marker', false !== strpos( $html, 'data-role="dirty"' ) );
 
-foreach ( array( 'wp_image_webp_converter_main_section' ) as $unused ) {
-    // Placeholder to keep the structure readable if fields change.
-    unset( $unused );
-}
-
-// Fields live under their section, not at the page root.
-global $wp_settings_fields;
-$section = $wp_settings_fields['webp-studio']['wp_image_webp_converter_main_section'] ?? array();
-$fields  = array_keys( $section );
-
+// The form prints its four fields straight from the callbacks (no settings section).
 wps_check(
-    'three settings fields registered',
-    3 === count( $fields ),
-    implode( ', ', $fields )
+    'four settings fields in the form',
+    4 === count( array_filter( array( '[enabled]', '[quality]', '[max_size]', '[delete_original]' ), function ( $name ) use ( $html ) {
+        return false !== strpos( $html, $name );
+    } ) )
 );
+wps_check( 'no counter is labelled just "Pendientes"', false === strpos( $html, '>Pendientes<' ) );
+wps_check( 'quality capped at 95 in the markup', 1 === preg_match( '/type="range"[^>]*\smax="95"/', $html ) && 1 === preg_match( '/data-control="quality-number"[^>]*\smax="95"/', $html ) );
+wps_check( 'four numbered steps', 4 === substr_count( $html, 'class="wps-card wps-step' ) );
+wps_check( 'old tab ids are gone', false === strpos( $html, 'data-tab="config"' ) && false === strpos( $html, 'data-tab="diagnostics"' ) );
 
 echo "\n== No PHP leakage ==\n";
 
@@ -136,7 +132,8 @@ wps_check( 'process_existing retired to 0', 0 === (int) $sanitized['process_exis
 echo "\n== Quality validation ==\n";
 
 $edge = $plugin->sanitize_options( array( 'quality' => '999' ) );
-wps_check( 'quality clamped to 100', 100 === (int) $edge['quality'], $edge['quality'] );
+// 2.2.0: 100 makes ImageMagick write lossless WebP, so 95 is the ceiling.
+wps_check( 'quality clamped to 95', 95 === (int) $edge['quality'], $edge['quality'] );
 
 // A negative value is not representable through the number input, but the server
 // must still refuse it. absint() turns it positive, so it is rejected explicitly.

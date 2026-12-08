@@ -136,6 +136,7 @@ class WP_Image_WebP_Converter_Admin {
                 'ajaxUrl' => admin_url( 'admin-ajax.php' ),
                 'nonce'   => wp_create_nonce( 'webp_converter_for_news' ),
                 'l10n'    => $this->strings(),
+                'lighten' => $this->plugin->lighten()->get_progress(),
             )
         );
     }
@@ -148,6 +149,46 @@ class WP_Image_WebP_Converter_Admin {
      */
     private function version( $path ) {
         return file_exists( $path ) ? (string) filemtime( $path ) : '1.0.0';
+    }
+
+    /**
+     * Explanations of why originals cannot be checked yet, by blocker key.
+     *
+     * One list for the server render and the script, so both say the same thing.
+     * %d and %s are filled in by the caller.
+     *
+     * @return array
+     */
+    private function purge_blocker_strings() {
+        return array(
+            'rewrite_pending' => __( 'Quedan %d entradas por actualizar. Termina el paso 3 antes de borrar originales: un contenido que aún apunta al .jpg se quedaría sin imagen.', 'webp-studio' ),
+            'content_changed' => __( 'Se acaba de actualizar contenido y la última revisión ya no vale. Vuelve a buscar enlaces antiguos desde cero (paso 3).', 'webp-studio' ),
+            'options_skipped' => __( 'La última revisión no incluyó las opciones del sitio. Vuelve a buscar enlaces antiguos desde cero (paso 3).', 'webp-studio' ),
+            'scan_incomplete' => __( 'Todavía no se ha revisado todo el contenido, así que no se borrará nada. Pulsa "Buscar enlaces antiguos" (paso 3) y espera a que termine.', 'webp-studio' ),
+            'other'           => __( 'La última revisión falló (%s), así que no se borrará nada. Vuelve a buscar enlaces antiguos desde cero (paso 3).', 'webp-studio' ),
+        );
+    }
+
+    /**
+     * Key of the reason originals cannot be checked now, '' when nothing blocks.
+     *
+     * @param array $purge Purge state from the queue.
+     * @return string
+     */
+    private function purge_blocker_key( array $purge ) {
+        if ( empty( $purge['pending'] ) ) {
+            return '';
+        }
+
+        if ( ! empty( $purge['openRewrite'] ) ) {
+            return 'rewrite_pending';
+        }
+
+        if ( ! empty( $purge['ready'] ) ) {
+            return '';
+        }
+
+        return ! empty( $purge['blocker'] ) ? (string) $purge['blocker'] : 'scan_incomplete';
     }
 
     /**
@@ -164,54 +205,78 @@ class WP_Image_WebP_Converter_Admin {
             'stateDone'            => __( 'Completado', 'webp-studio' ),
             'stateDoneWithIssues'  => __( 'Completado con incidencias', 'webp-studio' ),
             'stateFailed'          => __( 'Fallido', 'webp-studio' ),
+            'stateMisconfigured'   => __( 'Ajustes por revisar', 'webp-studio' ),
             'stateUnknown'         => __( 'Estado no verificable', 'webp-studio' ),
             'runProgress'          => __( 'Procesadas %1$d de %2$d imágenes.', 'webp-studio' ),
             'convertN'             => __( 'Convertir %d imágenes', 'webp-studio' ),
+            'convertOne'           => __( 'Convertir 1 imagen', 'webp-studio' ),
             'convertedAll'         => __( 'Biblioteca convertida', 'webp-studio' ),
             'never'                => __( 'Nunca', 'webp-studio' ),
             'connectionLost'       => __( 'Se perdió la conexión con el servidor. El trabajo puede seguir en curso; reintentando.', 'webp-studio' ),
             'networkError'         => __( 'No se pudo contactar con el servidor.', 'webp-studio' ),
             'genericError'         => __( 'Error desconocido.', 'webp-studio' ),
             'noActivity'           => __( 'Todavía no hay actividad registrada.', 'webp-studio' ),
-            'showMore'             => __( 'Ver más registros', 'webp-studio' ),
+            'showMore'             => __( 'Ver más', 'webp-studio' ),
             'previewGenerating'    => __( 'Generando ejemplo…', 'webp-studio' ),
             'previewFailed'        => __( 'No se pudo generar la vista previa.', 'webp-studio' ),
             'previewSaving'        => __( 'Ahorras %1$d%% frente al mismo JPEG (%2$s a %3$s).', 'webp-studio' ),
             'previewHeavier'       => __( 'Pesa %1$d%% más que el mismo JPEG (%2$s). Baja la calidad si quieres aligerarlo.', 'webp-studio' ),
             'previewSame'          => __( 'Mismo tamaño que el JPEG equivalente.', 'webp-studio' ),
-            'confirmConvert'       => __( 'Se convertirán %d imágenes con la configuración guardada.', 'webp-studio' ),
-            'confirmIrreversible'  => __( 'La operación eliminará los originales de forma permanente. Confirma que tienes una copia de seguridad.', 'webp-studio' ),
-            'confirmQuality'       => __( 'Calidad guardada: %d.', 'webp-studio' ),
+            'confirmConvert'       => __( 'Se convertirán %d imágenes con los ajustes guardados.', 'webp-studio' ),
+            'confirmQuality'       => __( 'Calidad: %d.', 'webp-studio' ),
+            'confirmMaxSize'       => __( 'Tamaño máximo: %d px.', 'webp-studio' ),
+            'confirmIrreversible'  => __( 'Está activado eliminar los originales: se borrarán para siempre. Asegúrate de tener una copia de seguridad.', 'webp-studio' ),
             'confirmClearLog'      => __( 'Se vaciará el registro de actividad. ¿Continuar?', 'webp-studio' ),
-            'unsavedChanges'       => __( 'Tienes cambios sin guardar. La conversión usará la configuración guardada, no estos valores.', 'webp-studio' ),
-            'enabled'              => __( 'Activado', 'webp-studio' ),
-            'disabled'             => __( 'Desactivado', 'webp-studio' ),
-            'enable'               => __( 'Activar', 'webp-studio' ),
-            'disable'              => __( 'Desactivar', 'webp-studio' ),
+            'unsavedChanges'       => __( 'Hay cambios sin guardar.', 'webp-studio' ),
 
             // Rewrite queue.
-            'queueConfirmEnqueue'  => __( 'Se revisará todo el contenido del sitio y se añadirá a la cola lo que quede pendiente. Es una operación de solo lectura: no reescribe nada todavía. ¿Continuar?', 'webp-studio' ),
-            'queueConfirmProcess'  => __( 'Se reescribirán las URLs guardadas en el contenido. Antes de cada cambio se guarda el valor anterior, así que todo es reversible. ¿Continuar?', 'webp-studio' ),
-            'queueConfirmRollback' => __( 'Se restaurará el valor anterior de la última entrada reescrita. ¿Continuar?', 'webp-studio' ),
-            'queuePurgeWarning'    => __( 'ATENCIÓN: al purgar el historial se pierde la posibilidad de deshacer las reescrituras. Las imágenes seguirán en WebP y el contenido ya no volverá atrás por sí solo. Es la única acción de esta pantalla que no se puede deshacer.', 'webp-studio' ),
-            'queuePurgeConfirm'    => __( 'Confirmo que entiendo que se pierde la reversión. ¿Purgar el historial?', 'webp-studio' ),
-            'queuePurgeOriginalsConfirm' => __( 'Se revisará todo el contenido del sitio y se borrará cada original que nada siga usando. Los originales que todavía estén referenciados se conservarán. Esta acción no se puede deshacer. ¿Continuar?', 'webp-studio' ),
-            'queueNotReady'        => __( 'Las tablas de la cola no están creadas.', 'webp-studio' ),
+            'queueConfirmEnqueue'  => __( 'Se revisará todo el contenido del sitio en busca de enlaces antiguos. Solo se lee: no se cambia nada todavía. ¿Continuar?', 'webp-studio' ),
+            'queueConfirmProcess'  => __( 'Se cambiarán los enlaces en el contenido. Antes de cada cambio se guarda el valor anterior, así que se puede deshacer. ¿Continuar?', 'webp-studio' ),
+            'queueConfirmRollback' => __( 'Se restaurará el valor anterior de la última entrada actualizada. ¿Continuar?', 'webp-studio' ),
+            'queuePurgeConfirm'    => __( 'Confirmo que perderé la posibilidad de deshacer los cambios de enlaces. ¿Purgar el historial?', 'webp-studio' ),
+            'queuePurgeOriginalsConfirm' => __( 'Se revisará todo el contenido y se borrará cada original que nada use. Los que sigan en uso se conservan. Esto no se puede deshacer. ¿Continuar?', 'webp-studio' ),
             'queueProgress'        => __( 'Revisadas %1$d de %2$d entradas.', 'webp-studio' ),
-            'queueSummary'         => __( '%1$d omitidas, %2$d con error. Escaneo: %3$s.', 'webp-studio' ),
+            'queueSummary'         => __( '%1$d omitidas, %2$d con error. Búsqueda: %3$s.', 'webp-studio' ),
             'queueLast'            => __( 'Último cambio: entrada #%1$d, %2$d URLs, %3$s.', 'webp-studio' ),
+            'updateN'              => __( 'Actualizar %d entradas', 'webp-studio' ),
+            'updateNone'           => __( 'Actualizar entradas', 'webp-studio' ),
+            'updateOne'            => __( 'Actualizar 1 entrada', 'webp-studio' ),
             'queueScanPhase'       => array(
                 'post'     => __( 'entradas', 'webp-studio' ),
                 'postmeta' => __( 'campos personalizados', 'webp-studio' ),
                 'option'   => __( 'opciones', 'webp-studio' ),
                 'refs'     => __( 'referencias', 'webp-studio' ),
-                'done'     => __( 'escaneo completado', 'webp-studio' ),
+                'done'     => __( 'terminada', 'webp-studio' ),
             ),
+            'purgeBlocked'         => $this->purge_blocker_strings(),
+            'queueReasons'         => $this->queue_reason_labels(),
+            'refsAt'               => __( 'Última revisión completa del contenido: %s. Lo guardado después no está comprobado.', 'webp-studio' ),
+            'refsNone'             => __( 'Todavía no se ha revisado todo el contenido, así que no hay nada comprobado.', 'webp-studio' ),
+
+            // Lightening.
+            'lightenRunning'       => __( 'Aligerando en segundo plano…', 'webp-studio' ),
+            'lightenDone'          => __( 'Terminado.', 'webp-studio' ),
+            'lightenStopped'       => __( 'Detenido.', 'webp-studio' ),
+            'lightenNone'          => __( 'Todavía no se ha revisado nada.', 'webp-studio' ),
+            'lightenProgress'      => __( 'Revisadas %1$d de %2$d · %3$d aligeradas · %4$s recuperados', 'webp-studio' ),
+            'lightenFailed'        => __( ' · %d con error', 'webp-studio' ),
+            'lightenWaiting'       => __( 'Hay otra ejecución en curso. Reintentando…', 'webp-studio' ),
+            'undoN'                => __( 'Deshacer (restaurar %d copias)', 'webp-studio' ),
+            'undoOne'              => __( 'Deshacer (restaurar 1 copia)', 'webp-studio' ),
+            'confirmRestore'       => __( 'Se restaurarán %d imágenes a como estaban antes de aligerarlas. ¿Continuar?', 'webp-studio' ),
+            'restoring'            => __( 'Restaurando… quedan %d.', 'webp-studio' ),
+            'confirmPurgeBackups'  => __( 'Se borrarán %d copias. Después no podrás deshacer el aligerado y puede que fueran la única versión en calidad completa. Esto no se puede deshacer. ¿Continuar?', 'webp-studio' ),
+            'purgingBackups'       => __( 'Borrando copias… quedan %d.', 'webp-studio' ),
+            'backupsSome'          => __( 'Copias guardadas: %1$d (%2$s en disco).', 'webp-studio' ),
+            'backupsCount'         => __( 'Copias guardadas: %d.', 'webp-studio' ),
+            'backupsNone'          => __( 'No hay copias.', 'webp-studio' ),
         );
     }
 
     /**
-     * Registers options, sections and fields.
+     * Registers the option and its sanitizer. The fields are printed by the callbacks
+     * below, straight into the form, so no settings section (and no empty table
+     * column) is involved.
      */
     public function register_settings() {
         register_setting(
@@ -219,31 +284,6 @@ class WP_Image_WebP_Converter_Admin {
             WP_Image_WebP_Converter::OPTION_NAME,
             array( $this->plugin, 'sanitize_options' )
         );
-
-        add_settings_section(
-            'wp_image_webp_converter_main_section',
-            __( 'Configuración de conversión', 'webp-studio' ),
-            '__return_false',
-            'webp-studio'
-        );
-
-        // Title is emitted by each callback as its own label, so the API title column
-        // is left empty to avoid a duplicated heading.
-        $fields = array(
-            'wp_image_webp_enabled'        => 'field_enabled_cb',
-            'wp_image_webp_quality'         => 'field_quality_cb',
-            'wp_image_webp_delete_original' => 'field_delete_original_cb',
-        );
-
-        foreach ( $fields as $id => $callback ) {
-            add_settings_field(
-                $id,
-                '',
-                array( $this, $callback ),
-                'webp-studio',
-                'wp_image_webp_converter_main_section'
-            );
-        }
     }
 
     /**
@@ -253,38 +293,48 @@ class WP_Image_WebP_Converter_Admin {
         $options = $this->plugin->get_options();
         ?>
         <div class="wps-field">
-            <div class="wps-field__row">
-                <div>
-                    <label class="wps-field__label" for="wps-enabled">
-                        <?php esc_html_e( 'Conversión automática', 'webp-studio' ); ?>
-                    </label>
-                    <span class="wps-field__hint">
-                        <?php esc_html_e( 'Aplica a las imágenes que se suban en adelante. No convierte la biblioteca existente.', 'webp-studio' ); ?>
-                    </span>
-                </div>
-                <input type="checkbox" id="wps-enabled"
+            <label class="wps-check" for="wps-enabled">
+                <input type="checkbox" id="wps-enabled" aria-describedby="wps-enabled-hint"
                     name="<?php echo esc_attr( WP_Image_WebP_Converter::OPTION_NAME ); ?>[enabled]"
                     value="1" <?php checked( ! empty( $options['enabled'] ) ); ?> />
-            </div>
+                <span class="wps-field__label"><?php esc_html_e( 'Conversión automática', 'webp-studio' ); ?></span>
+            </label>
+            <span class="wps-field__hint" id="wps-enabled-hint">
+                <?php esc_html_e( 'Convierte y aligera las imágenes nuevas al subirlas.', 'webp-studio' ); ?>
+            </span>
         </div>
         <?php
     }
 
     /**
-     * Quality field: slider, number input and presets.
+     * Prints a row of preset buttons for a number input.
      *
-     * Presets are UI shortcuts only. They never write to the option until the form
-     * is saved, so an unsaved preset cannot leak into a background run.
+     * Presets are UI shortcuts only: they never write the option until the form is saved.
+     *
+     * @param string $target Input data-control value.
+     * @param array  $presets value => label.
+     */
+    private function render_presets( $target, array $presets ) {
+        echo '<div class="wps-presets">';
+        foreach ( $presets as $value => $label ) {
+            printf(
+                '<button type="button" class="wps-btn" data-preset="%1$s" data-target="%2$s" aria-pressed="false">%3$s</button>',
+                esc_attr( $value ),
+                esc_attr( $target ),
+                esc_html( $label )
+            );
+        }
+        echo '</div>';
+    }
+
+    /**
+     * Quality field: slider, number input and presets.
      */
     public function field_quality_cb() {
         $options = $this->plugin->get_options();
-        $quality = isset( $options['quality'] ) ? (int) $options['quality'] : 80;
-        $quality = max( 0, min( 100, $quality ) );
-        $presets = array(
-            65 => __( 'Más compresión', 'webp-studio' ),
-            85 => __( 'Equilibrado', 'webp-studio' ),
-            95 => __( 'Alta calidad', 'webp-studio' ),
-        );
+        $quality = isset( $options['quality'] ) ? (int) $options['quality'] : 88;
+        $max     = WP_Image_WebP_Converter::MAX_QUALITY;
+        $quality = max( 0, min( $max, $quality ) );
         ?>
         <div class="wps-field">
             <label class="wps-field__label" for="wps-quality-slider">
@@ -294,31 +344,70 @@ class WP_Image_WebP_Converter_Admin {
             <div class="wps-quality">
                 <div class="wps-quality__slider">
                     <input type="range" id="wps-quality-slider" data-control="quality-slider"
-                        min="0" max="100" step="1" value="<?php echo esc_attr( $quality ); ?>"
+                        min="0" max="<?php echo esc_attr( $max ); ?>" step="1" value="<?php echo esc_attr( $quality ); ?>"
                         aria-describedby="wps-quality-hint" />
-                    <div class="wps-quality__ticks">
+                    <div class="wps-quality__ticks" aria-hidden="true">
                         <span><?php esc_html_e( 'Menor tamaño', 'webp-studio' ); ?></span>
                         <span><?php esc_html_e( 'Mayor calidad', 'webp-studio' ); ?></span>
                     </div>
                 </div>
-                <output class="wps-quality__value" data-control="quality-value"
-                    for="wps-quality-slider"><?php echo esc_html( $quality ); ?></output>
-                <input type="number" class="wps-quality__number" data-control="quality-number"
+                <input type="number" class="wps-number" data-control="quality-number"
                     name="<?php echo esc_attr( WP_Image_WebP_Converter::OPTION_NAME ); ?>[quality]"
-                    min="0" max="100" step="1" value="<?php echo esc_attr( $quality ); ?>"
+                    min="0" max="<?php echo esc_attr( $max ); ?>" step="1" value="<?php echo esc_attr( $quality ); ?>"
                     aria-label="<?php esc_attr_e( 'Calidad WebP, valor numérico', 'webp-studio' ); ?>" />
             </div>
 
-            <div class="wps-presets">
-                <?php foreach ( $presets as $value => $label ) : ?>
-                    <button type="button" class="wps-btn" data-preset="<?php echo esc_attr( $value ); ?>">
-                        <?php echo esc_html( $label . ' · ' . $value ); ?>
-                    </button>
-                <?php endforeach; ?>
-            </div>
+            <?php
+            $this->render_presets(
+                'quality-number',
+                array(
+                    75 => __( 'Más ligera · 75', 'webp-studio' ),
+                    88 => __( 'Recomendada · 88', 'webp-studio' ),
+                    $max => __( 'Máxima · 95', 'webp-studio' ),
+                )
+            );
+            ?>
 
             <span class="wps-field__hint" id="wps-quality-hint">
-                <?php esc_html_e( 'Una calidad más alta produce archivos más pesados. No se garantiza un porcentaje concreto de ahorro: depende de cada imagen.', 'webp-studio' ); ?>
+                <?php esc_html_e( 'Más calidad, archivos más pesados. El máximo es 95.', 'webp-studio' ); ?>
+            </span>
+        </div>
+        <?php
+    }
+
+    /**
+     * Maximum size field.
+     */
+    public function field_max_size_cb() {
+        $options = $this->plugin->get_options();
+        $size    = isset( $options['max_size'] ) ? (int) $options['max_size'] : 0;
+        ?>
+        <div class="wps-field">
+            <label class="wps-field__label" for="wps-max-size">
+                <?php esc_html_e( 'Tamaño máximo (px)', 'webp-studio' ); ?>
+            </label>
+
+            <div class="wps-quality">
+                <input type="number" class="wps-number wps-number--wide" id="wps-max-size" data-control="max-size"
+                    name="<?php echo esc_attr( WP_Image_WebP_Converter::OPTION_NAME ); ?>[max_size]"
+                    min="0" max="10000" step="1" value="<?php echo esc_attr( $size ); ?>"
+                    aria-describedby="wps-max-size-hint" />
+            </div>
+
+            <?php
+            $this->render_presets(
+                'max-size',
+                array(
+                    1200 => '1200',
+                    1600 => '1600',
+                    2048 => '2048',
+                    0    => __( 'Sin límite', 'webp-studio' ),
+                )
+            );
+            ?>
+
+            <span class="wps-field__hint" id="wps-max-size-hint">
+                <?php esc_html_e( 'Lado mayor de la imagen. 0 = sin límite. Recomendado: 1600.', 'webp-studio' ); ?>
             </span>
         </div>
         <?php
@@ -330,36 +419,27 @@ class WP_Image_WebP_Converter_Admin {
     public function field_delete_original_cb() {
         $options = $this->plugin->get_options();
         $delete  = ! empty( $options['delete_original'] );
+        $name    = WP_Image_WebP_Converter::OPTION_NAME . '[delete_original]';
         ?>
-        <div class="wps-field">
-            <span class="wps-field__label" id="wps-originals-label">
-                <?php esc_html_e( 'Archivos originales', 'webp-studio' ); ?>
-            </span>
+        <fieldset class="wps-field wps-fieldset">
+            <legend class="wps-field__label"><?php esc_html_e( 'Archivos originales', 'webp-studio' ); ?></legend>
 
-            <label class="wps-radio">
-                <input type="radio" name="<?php echo esc_attr( WP_Image_WebP_Converter::OPTION_NAME ); ?>[delete_original]"
-                    value="0" data-control="delete-original"
-                    <?php checked( ! $delete ); ?> />
+            <label class="wps-check">
+                <input type="radio" name="<?php echo esc_attr( $name ); ?>" value="0"
+                    data-control="delete-original" <?php checked( ! $delete ); ?> />
                 <?php esc_html_e( 'Conservar originales', 'webp-studio' ); ?>
             </label>
 
-            <label class="wps-radio">
-                <input type="radio" name="<?php echo esc_attr( WP_Image_WebP_Converter::OPTION_NAME ); ?>[delete_original]"
-                    value="1" data-control="delete-original"
-                    <?php checked( $delete ); ?> />
+            <label class="wps-check">
+                <input type="radio" name="<?php echo esc_attr( $name ); ?>" value="1"
+                    data-control="delete-original" <?php checked( $delete ); ?> />
                 <?php esc_html_e( 'Eliminar después de convertir', 'webp-studio' ); ?>
             </label>
 
             <div class="wps-notice wps-notice--warning" id="wps-originals-warning" <?php echo $delete ? '' : 'hidden'; ?>>
-                <p>
-                    <?php esc_html_e( 'La eliminación es permanente: una imagen WebP no puede volver a convertirse al formato original. El conversor solo borra el original después de validar el archivo convertido y sus miniaturas, pero la decisión es tuya. Haz una copia de seguridad antes de aplicarlo a tu biblioteca.', 'webp-studio' ); ?>
-                </p>
+                <p><?php esc_html_e( 'Los originales se borran para siempre y un WebP no puede volver a JPG o PNG. Haz una copia de seguridad de la carpeta de subidas antes de convertir tu biblioteca.', 'webp-studio' ); ?></p>
             </div>
-
-            <span class="wps-field__hint">
-                <?php esc_html_e( 'Guardar esta opción no convierte ni elimina nada por sí solo.', 'webp-studio' ); ?>
-            </span>
-        </div>
+        </fieldset>
         <?php
     }
 
@@ -371,9 +451,6 @@ class WP_Image_WebP_Converter_Admin {
         ?>
         <div class="wps-card">
             <h2><?php esc_html_e( 'Vista previa', 'webp-studio' ); ?></h2>
-            <p class="wps-card__hint">
-                <?php esc_html_e( 'Compara el resultado con la calidad elegida, usando una imagen del propio plugin.', 'webp-studio' ); ?>
-            </p>
 
             <?php if ( $sample ) : ?>
                 <div class="wps-preview">
@@ -401,7 +478,7 @@ class WP_Image_WebP_Converter_Admin {
                 </div>
             <?php else : ?>
                 <p class="wps-preview__status">
-                    <?php esc_html_e( 'Vista previa no disponible: no se pudo generar la imagen de ejemplo.', 'webp-studio' ); ?>
+                    <?php esc_html_e( 'No se pudo generar la imagen de ejemplo.', 'webp-studio' ); ?>
                 </p>
             <?php endif; ?>
         </div>
@@ -409,54 +486,59 @@ class WP_Image_WebP_Converter_Admin {
     }
 
     /**
-     * Library summary, shared by every tab.
+     * One metric tile.
      *
-     * @param string $class Extra class for the wrapper.
+     * @param string $label Visible label.
+     * @param mixed  $value Value.
+     * @param string $attr  Full attribute for the value element, e.g. data-metric="total".
+     * @param string $class Modifier class.
      */
-    public function render_summary( $class = '' ) {
-        $status = $this->plugin->build_status_payload();
-        $percent = $status['coverage'];
-
-        echo '<div class="wps-card ' . esc_attr( $class ) . '">';
-        echo '<h2>' . esc_html__( 'Resumen de la biblioteca', 'webp-studio' ) . '</h2>';
-
-        echo '<div class="wps-grid wps-grid--thirds">';
-
+    private function metric( $label, $value, $attr, $class = '' ) {
         printf(
-            '<div class="wps-metric"><span class="wps-metric__value" data-metric="total">%s</span><span class="wps-metric__label">%s</span></div>',
-            esc_html( $status['total'] ),
-            esc_html__( 'Total', 'webp-studio' )
+            '<div class="wps-metric %1$s"><span class="wps-metric__value" %2$s>%3$s</span><span class="wps-metric__label">%4$s</span></div>',
+            esc_attr( $class ),
+            $attr, // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- fixed attribute from this file.
+            esc_html( $value ),
+            esc_html( $label )
         );
+    }
 
-        printf(
-            '<div class="wps-metric wps-metric--done"><span class="wps-metric__value" data-metric="converted">%s</span><span class="wps-metric__label">%s</span></div>',
-            esc_html( $status['converted'] ),
-            esc_html__( 'En WebP', 'webp-studio' )
-        );
+    /**
+     * Library summary. Only on the Biblioteca tab.
+     *
+     * @param array $status Status payload.
+     */
+    private function render_summary( array $status ) {
+        $percent = (int) $status['coverage'];
+        ?>
+        <section class="wps-card" aria-labelledby="wps-summary-title">
+            <h2 id="wps-summary-title"><?php esc_html_e( 'Tu biblioteca', 'webp-studio' ); ?></h2>
 
-        printf(
-            '<div class="wps-metric wps-metric--pending"><span class="wps-metric__value" data-metric="pending">%s</span><span class="wps-metric__label">%s</span></div>',
-            esc_html( $status['pending'] ),
-            esc_html__( 'Pendientes', 'webp-studio' )
-        );
+            <div class="wps-grid wps-grid--metrics">
+                <?php
+                $this->metric( __( 'Total', 'webp-studio' ), $status['total'], 'data-metric="total"' );
+                $this->metric( __( 'En WebP', 'webp-studio' ), $status['converted'], 'data-metric="converted"', 'wps-metric--done' );
+                $this->metric( __( 'Sin convertir', 'webp-studio' ), $status['pending'], 'data-metric="pending"', 'wps-metric--pending' );
+                ?>
+            </div>
 
-        echo '</div>';
+            <div class="wps-coverage" role="progressbar" aria-valuemin="0" aria-valuemax="100"
+                aria-valuenow="<?php echo esc_attr( $percent ); ?>"
+                aria-label="<?php esc_attr_e( 'Porcentaje de la biblioteca en WebP', 'webp-studio' ); ?>">
+                <div class="wps-coverage__fill<?php echo $percent >= 100 ? ' is-complete' : ''; ?>" style="width:<?php echo esc_attr( $percent ); ?>%"></div>
+            </div>
 
-        printf(
-            '<div class="wps-coverage"><div class="wps-coverage__fill%2$s" style="width:%1$d%%"></div></div>',
-            $percent,
-            $percent >= 100 ? ' is-complete' : ''
-        );
+            <p class="wps-summary__line">
+                <span><?php esc_html_e( 'de la biblioteca está en WebP', 'webp-studio' ); ?></span>
+                <strong class="wps-summary__percent"><?php echo esc_html( $percent ); ?>%</strong>
+            </p>
 
-        printf(
-            '<div class="wps-summary__line"><span>%1$s</span><span class="wps-summary__percent">%2$d%%</span></div>',
-            esc_html__( 'de la biblioteca está en WebP', 'webp-studio' ),
-            $percent
-        );
-
-        echo '<p class="wps-card__hint">' . esc_html__( 'Los tres contadores se refieren a adjuntos de imagen, no a archivos ni miniaturas.', 'webp-studio' ) . '</p>';
-
-        echo '</div>';
+            <p class="wps-card__hint">
+                <?php esc_html_e( 'Se cuentan imágenes de la biblioteca, no archivos ni miniaturas.', 'webp-studio' ); ?>
+                <?php esc_html_e( 'Los trabajos siguen en segundo plano aunque cierres la página. Dependen de las visitas al sitio: con poco tráfico avanzan más despacio.', 'webp-studio' ); ?>
+            </p>
+        </section>
+        <?php
     }
 
     /**
@@ -467,22 +549,20 @@ class WP_Image_WebP_Converter_Admin {
             wp_die( esc_html__( 'No tienes permisos para acceder a esta página.', 'webp-studio' ) );
         }
 
-        $options  = $this->plugin->get_options();
-        $status   = $this->plugin->build_status_payload();
-        $history  = $this->plugin->get_history_entries( 5 );
-        $webp_ok  = $this->plugin->editor_supports_webp();
+        $status  = $this->plugin->build_status_payload();
+        $webp_ok = $this->plugin->editor_supports_webp();
+        $pending = (int) $status['pending'];
         ?>
         <div class="wrap">
             <div class="wps-admin">
 
                 <header class="wps-header">
                     <h1><?php esc_html_e( 'WebP Studio', 'webp-studio' ); ?></h1>
-                    <p><?php esc_html_e( 'Optimización de imágenes, sin complicaciones.', 'webp-studio' ); ?></p>
                     <span class="wps-header__badge">
                         <?php
                         printf(
                             /* translators: %s: plugin version. */
-                            esc_html__( 'WebP Studio · versión %s', 'webp-studio' ),
+                            esc_html__( 'versión %s', 'webp-studio' ),
                             esc_html( $this->plugin->get_version() )
                         );
                         ?>
@@ -491,237 +571,49 @@ class WP_Image_WebP_Converter_Admin {
 
                 <?php if ( ! $webp_ok ) : ?>
                     <div class="wps-notice wps-notice--danger">
-                        <p><?php esc_html_e( 'Este servidor no puede generar imágenes WebP. El plugin no puede convertir nada hasta que se instale una biblioteca compatible.', 'webp-studio' ); ?></p>
+                        <p><?php esc_html_e( 'Este servidor no puede generar imágenes WebP. El plugin no podrá convertir nada hasta que se instale una biblioteca compatible.', 'webp-studio' ); ?></p>
                     </div>
-                <?php elseif ( ! empty( $options['delete_original'] ) ) : ?>
-                    <div class="wps-notice wps-notice--info">
-                        <p><?php esc_html_e( 'Al convertir se elimina el archivo original de forma permanente. Mantén una copia de seguridad de tu carpeta de subidas antes de convertir imágenes existentes.', 'webp-studio' ); ?></p>
+                <?php elseif ( 'misconfigured' === $status['state'] ) : ?>
+                    <div class="wps-notice wps-notice--danger">
+                        <p><?php echo esc_html( $status['message'] ); ?></p>
                     </div>
                 <?php endif; ?>
 
                 <nav class="wps-nav" role="tablist" aria-label="<?php esc_attr_e( 'Secciones de WebP Studio', 'webp-studio' ); ?>">
-                    <button type="button" class="wps-nav__tab" role="tab" data-tab="config"
-                        id="wps-tab-config" aria-controls="wps-panel-config"
+                    <button type="button" class="wps-nav__tab" role="tab" data-tab="settings"
+                        id="wps-tab-settings" aria-controls="wps-panel-settings"
                         aria-selected="true" tabindex="0">
-                        <?php esc_html_e( 'Configuración', 'webp-studio' ); ?>
+                        <?php esc_html_e( 'Ajustes', 'webp-studio' ); ?>
                     </button>
                     <button type="button" class="wps-nav__tab" role="tab" data-tab="library"
                         id="wps-tab-library" aria-controls="wps-panel-library"
                         aria-selected="false" tabindex="-1">
                         <?php esc_html_e( 'Biblioteca', 'webp-studio' ); ?>
-                        <span class="wps-nav__count" data-tab-count="pending"><?php echo esc_html( $status['pending'] ); ?></span>
+                        <span class="wps-nav__count" data-tab-count="pending" <?php echo $pending > 0 ? '' : 'hidden'; ?>>
+                            <span data-tab-count-n><?php echo esc_html( $pending ); ?></span>
+                            <span class="wps-visually-hidden"><?php esc_html_e( 'imágenes sin convertir', 'webp-studio' ); ?></span>
+                        </span>
                     </button>
-                    <button type="button" class="wps-nav__tab" role="tab" data-tab="diagnostics"
-                        id="wps-tab-diagnostics" aria-controls="wps-panel-diagnostics"
+                    <button type="button" class="wps-nav__tab" role="tab" data-tab="activity"
+                        id="wps-tab-activity" aria-controls="wps-panel-activity"
                         aria-selected="false" tabindex="-1">
-                        <?php esc_html_e( 'Diagnóstico', 'webp-studio' ); ?>
+                        <?php esc_html_e( 'Actividad', 'webp-studio' ); ?>
                     </button>
                 </nav>
 
-                <!-- Configuración -->
-                <div class="wps-panel" data-panel="config" id="wps-panel-config" role="tabpanel"
-                    aria-labelledby="wps-tab-config" tabindex="0">
-                    <?php $this->render_summary( 'wps-summary--config' ); ?>
-
-                    <div class="wps-grid wps-grid--split">
-                        <div class="wps-card">
-                            <h2><?php esc_html_e( 'Configuración de conversión', 'webp-studio' ); ?></h2>
-
-                            <form method="post" action="options.php" data-form="settings">
-                                <?php
-                                settings_fields( 'wp_image_webp_converter_options_group' );
-                                do_settings_sections( 'webp-studio' );
-                                ?>
-
-                                <p class="wps-feedback" data-role="dirty" role="status" style="display:none"></p>
-
-                                <div class="wps-actions">
-                                    <?php submit_button( __( 'Guardar ajustes', 'webp-studio' ), 'primary', 'submit', false ); ?>
-                                    <p class="wps-actions__note">
-                                        <?php esc_html_e( 'Guardar solo persiste la configuración. No inicia ninguna conversión.', 'webp-studio' ); ?>
-                                    </p>
-                                </div>
-                            </form>
-
-                            <script>
-                            ( function () {
-                                var warn = document.getElementById( 'wps-originals-warning' );
-                                var radios = document.querySelectorAll( '[data-control="delete-original"]' );
-                                Array.prototype.forEach.call( radios, function ( radio ) {
-                                    radio.addEventListener( 'change', function () {
-                                        warn.hidden = radio.value !== '1';
-                                    } );
-                                } );
-                            } )();
-                            </script>
-                        </div>
-
-                        <?php $this->render_preview(); ?>
-                    </div>
+                <div class="wps-panel" data-panel="settings" id="wps-panel-settings" role="tabpanel"
+                    aria-labelledby="wps-tab-settings" tabindex="0">
+                    <?php $this->render_settings_panel(); ?>
                 </div>
 
-                <!-- Biblioteca -->
                 <div class="wps-panel" data-panel="library" id="wps-panel-library" role="tabpanel"
                     aria-labelledby="wps-tab-library" tabindex="0" hidden>
-                    <?php $this->render_summary( 'wps-summary--library' ); ?>
-
-                    <div class="wps-grid wps-grid--split">
-                        <div class="wps-card">
-                            <h2><?php esc_html_e( 'Convertir biblioteca existente', 'webp-studio' ); ?></h2>
-                            <p class="wps-card__hint">
-                                <?php esc_html_e( 'Usa la configuración guardada. Si hay cambios sin guardar en Configuración, no se aplicarán aquí.', 'webp-studio' ); ?>
-                            </p>
-
-                            <div class="wps-actions">
-                                <button type="button" class="wps-btn wps-btn--primary" data-action="convert">
-                                    <?php
-                                    printf(
-                                        /* translators: %d: pending count. */
-                                        esc_html__( 'Convertir %d imágenes', 'webp-studio' ),
-                                        (int) $status['pending']
-                                    );
-                                    ?>
-                                </button>
-                            </div>
-                            <p class="wps-feedback" data-role="convert-feedback" role="status"></p>
-
-                            <p class="wps-card__hint">
-                                <?php esc_html_e( 'El trabajo continúa en segundo plano aunque cierres esta página. Si el servidor no recibe visitas, el avance puede retrasarse porque depende del planificador del sistema.', 'webp-studio' ); ?>
-                            </p>
-                        </div>
-
-                        <?php $this->render_queue(); ?>
-
-                        <div class="wps-card">
-                            <h2><?php esc_html_e( 'Progreso del trabajo', 'webp-studio' ); ?></h2>
-
-                            <div class="wps-status" data-state="idle">
-                                <span class="wps-status__dot" aria-hidden="true"></span>
-                                <span class="wps-status__label"><?php esc_html_e( 'Sin trabajo en curso', 'webp-studio' ); ?></span>
-                            </div>
-                            <p class="wps-status__message" aria-live="polite"><?php esc_html_e( 'Sin trabajo en curso.', 'webp-studio' ); ?></p>
-
-                            <div class="wps-job">
-                                <div class="wps-job__track">
-                                    <div class="wps-job__fill"></div>
-                                </div>
-                                <p class="wps-job__text"><?php esc_html_e( 'Procesadas 0 de 0 imágenes.', 'webp-studio' ); ?></p>
-                            </div>
-
-                            <table class="widefat striped" style="margin-top:16px">
-                                <tbody>
-                                    <tr>
-                                        <th scope="row"><?php esc_html_e( 'Convertidas en esta ejecución', 'webp-studio' ); ?></th>
-                                        <td data-run="processed"><?php echo esc_html( $status['processed'] ); ?></td>
-                                    </tr>
-                                    <tr>
-                                        <th scope="row"><?php esc_html_e( 'Omitidas en esta ejecución', 'webp-studio' ); ?></th>
-                                        <td data-run="skipped"><?php echo esc_html( $status['skipped'] ); ?></td>
-                                    </tr>
-                                    <tr>
-                                        <th scope="row"><?php esc_html_e( 'Última actualización', 'webp-studio' ); ?></th>
-                                        <td data-run="updated"><?php echo esc_html( $status['updated'] ? $status['updated'] : __( 'Nunca', 'webp-studio' ) ); ?></td>
-                                    </tr>
-                                </tbody>
-                            </table>
-
-                            <p class="wps-card__hint">
-                                <?php esc_html_e( 'Estas cifras describen el último trabajo ejecutado. No son el inventario de la biblioteca.', 'webp-studio' ); ?>
-                            </p>
-                            <p class="wps-card__hint">
-                                <?php esc_html_e( 'No hay pausa ni cancelación: el motor procesa lotes pequeños de forma continua y el cursor se guarda entre ejecuciones.', 'webp-studio' ); ?>
-                            </p>
-                        </div>
-                    </div>
+                    <?php $this->render_library_panel( $status ); ?>
                 </div>
 
-                <!-- Diagnóstico -->
-                <div class="wps-panel" data-panel="diagnostics" id="wps-panel-diagnostics" role="tabpanel"
-                    aria-labelledby="wps-tab-diagnostics" tabindex="0" hidden>
-                    <?php $this->render_summary( 'wps-summary--diagnostics' ); ?>
-
-                    <div class="wps-grid wps-grid--split">
-                        <div class="wps-card">
-                            <h2><?php esc_html_e( 'Actividad reciente', 'webp-studio' ); ?></h2>
-
-                            <?php if ( ! empty( $history ) ) : ?>
-                                <ul class="wps-log">
-                                    <?php foreach ( $history as $entry ) : ?>
-                                        <li class="wps-log__entry" data-level="<?php echo esc_attr( $entry['level'] ); ?>">
-                                            <span class="wps-log__meta"><?php echo esc_html( $entry['time'] ); ?></span>
-                                            <?php echo esc_html( $entry['message'] ); ?>
-                                        </li>
-                                    <?php endforeach; ?>
-                                </ul>
-                            <?php else : ?>
-                                <p class="wps-log__empty"><?php esc_html_e( 'Todavía no hay actividad registrada.', 'webp-studio' ); ?></p>
-                            <?php endif; ?>
-
-                            <div class="wps-log__more">
-                                <button type="button" class="wps-btn" data-action="more-log" data-page="1" style="display:none">
-                                    <?php esc_html_e( 'Ver más registros', 'webp-studio' ); ?>
-                                </button>
-                            </div>
-
-                            <div class="wps-actions">
-                                <button type="button" class="wps-btn wps-btn--danger" data-action="clear-log">
-                                    <?php esc_html_e( 'Vaciar registro', 'webp-studio' ); ?>
-                                </button>
-                            </div>
-                        </div>
-
-                        <div class="wps-card">
-                            <h2><?php esc_html_e( 'Registro de actividad', 'webp-studio' ); ?></h2>
-                            <p class="wps-card__hint">
-                                <?php esc_html_e( 'Guarda cada conversión y cada omisión con su motivo.', 'webp-studio' ); ?>
-                            </p>
-
-                            <div class="wps-actions" style="margin-top:0">
-                                <button type="button"
-                                    class="wps-btn <?php echo ! empty( $options['activity_log'] ) ? 'wps-btn--primary' : ''; ?>"
-                                    data-action="toggle-activity"
-                                    aria-pressed="<?php echo ! empty( $options['activity_log'] ) ? 'true' : 'false'; ?>">
-                                    <?php echo ! empty( $options['activity_log'] )
-                                        ? esc_html__( 'Desactivar', 'webp-studio' )
-                                        : esc_html__( 'Activar', 'webp-studio' ); ?>
-                                </button>
-                                <span class="wps-toggle-state" data-role="activity-state">
-                                    <?php echo ! empty( $options['activity_log'] )
-                                        ? esc_html__( 'Activado', 'webp-studio' )
-                                        : esc_html__( 'Desactivado', 'webp-studio' ); ?>
-                                </span>
-                            </div>
-
-                            <p class="wps-feedback" data-role="activity-feedback" role="status"></p>
-
-                            <p class="wps-card__hint">
-                                <?php esc_html_e( 'Los errores y avisos siempre se registran aunque el registro esté desactivado. Al desactivarlo solo se omiten las conversiones correctas. Las entradas se conservan en la base de datos y no se borran al actualizar el plugin.', 'webp-studio' ); ?>
-                            </p>
-
-                            <?php if ( ! empty( $status['skips'] ) ) : ?>
-                                <h3><?php esc_html_e( 'Motivos de omisión registrados', 'webp-studio' ); ?></h3>
-                                <ul>
-                                    <?php foreach ( $status['skips'] as $reason ) : ?>
-                                        <li>
-                                            <?php
-                                            printf(
-                                                /* translators: 1: count, 2: reason description. */
-                                                esc_html__( '%1$d — %2$s', 'webp-studio' ),
-                                                (int) $reason['count'],
-                                                esc_html( $reason['message'] )
-                                            );
-                                            ?>
-                                        </li>
-                                    <?php endforeach; ?>
-                                </ul>
-                            <?php endif; ?>
-
-                            <h3><?php esc_html_e( 'Mantenimiento', 'webp-studio' ); ?></h3>
-                            <p class="wps-card__hint">
-                                <?php esc_html_e( 'La conversión en segundo plano depende del planificador del sistema. Si el sitio recibe pocas visitas, el avance puede demorarse.', 'webp-studio' ); ?>
-                            </p>
-                        </div>
-                    </div>
+                <div class="wps-panel" data-panel="activity" id="wps-panel-activity" role="tabpanel"
+                    aria-labelledby="wps-tab-activity" tabindex="0" hidden>
+                    <?php $this->render_activity_panel( $status ); ?>
                 </div>
 
             </div>
@@ -730,66 +622,260 @@ class WP_Image_WebP_Converter_Admin {
     }
 
     /**
-     * URL rewrite queue card.
-     *
-     * Every figure shown here is read from the queue tables rather than from a
-     * local variable, so the screen and the AJAX endpoint can never disagree
-     * about what has been done.
+     * Ajustes: the form next to the preview.
      */
-    private function render_queue() {
-        $queue = $this->plugin->queue();
-        $state = $queue->get_progress();
+    private function render_settings_panel() {
+        ?>
+        <div class="wps-grid wps-grid--split">
+            <div class="wps-card">
+                <h2><?php esc_html_e( 'Al subir imágenes', 'webp-studio' ); ?></h2>
 
+                <form method="post" action="options.php" data-form="settings">
+                    <?php
+                    settings_fields( 'wp_image_webp_converter_options_group' );
+                    $this->field_enabled_cb();
+                    $this->field_quality_cb();
+                    $this->field_max_size_cb();
+                    $this->field_delete_original_cb();
+                    ?>
+
+                    <p class="wps-feedback" data-role="dirty" role="status"></p>
+
+                    <div class="wps-actions">
+                        <?php submit_button( __( 'Guardar ajustes', 'webp-studio' ), 'primary', 'submit', false ); ?>
+                    </div>
+                    <p class="wps-card__hint">
+                        <?php esc_html_e( 'Guardar no cambia las imágenes que ya tienes: eso se hace en Biblioteca.', 'webp-studio' ); ?>
+                    </p>
+                </form>
+            </div>
+
+            <?php $this->render_preview(); ?>
+        </div>
+        <?php
+    }
+
+    /**
+     * Biblioteca: the summary and the four steps.
+     *
+     * @param array $status Status payload.
+     */
+    private function render_library_panel( array $status ) {
+        $options = $this->plugin->get_options();
+        $queue   = $this->plugin->queue()->get_progress();
+        $lighten = $this->plugin->lighten()->get_progress();
+
+        $this->render_summary( $status );
+        ?>
+        <ol class="wps-steps">
+            <?php
+            $this->render_step_convert( $status, $options );
+            $this->render_step_lighten( $lighten );
+            $this->render_step_links( $queue );
+            $this->render_step_free( $queue, $lighten, $options );
+            ?>
+        </ol>
+        <?php
+    }
+
+    /**
+     * Opens a step card.
+     *
+     * @param string $key   Step key.
+     * @param string $title Title with its number.
+     * @param string $why   One-sentence purpose.
+     * @param string $extra Extra attributes for the <li>.
+     */
+    private function step_open( $key, $title, $why, $extra = '' ) {
+        $tag = 'free' === $key
+            ? '<span class="wps-step__tag">' . esc_html__( 'No se puede deshacer', 'webp-studio' ) . '</span>'
+            : '';
+
+        printf(
+            '<li class="wps-card wps-step%1$s" data-step="%2$s" %3$s><div class="wps-step__head"><h2 class="wps-step__title">%4$s</h2>%6$s</div><p class="wps-step__why">%5$s</p>',
+            'free' === $key ? ' wps-step--danger' : '',
+            esc_attr( $key ),
+            $extra, // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- built with esc_attr() by the callers.
+            esc_html( $title ),
+            esc_html( $why ),
+            $tag // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped above.
+        );
+    }
+
+    /**
+     * Step 1: convert.
+     *
+     * @param array $status  Status payload.
+     * @param array $options Saved options, which are what a run uses.
+     */
+    private function render_step_convert( array $status, array $options ) {
+        $pending = (int) $status['pending'];
+
+        $this->step_open(
+            'convert',
+            __( '1. Convertir a WebP', 'webp-studio' ),
+            __( 'Convierte los JPG, PNG y GIF que aún no son WebP, con los ajustes guardados.', 'webp-studio' ),
+            sprintf(
+                'data-delete-original="%1$d" data-quality="%2$d" data-max-size="%3$d"',
+                empty( $options['delete_original'] ) ? 0 : 1,
+                (int) $options['quality'],
+                (int) $options['max_size']
+            )
+        );
+        ?>
+            <div class="wps-status" data-state="<?php echo esc_attr( $status['state'] ); ?>">
+                <span class="wps-status__dot" aria-hidden="true"></span>
+                <span class="wps-status__label"><?php esc_html_e( 'Sin trabajo en curso', 'webp-studio' ); ?></span>
+            </div>
+            <p class="wps-status__message" aria-live="polite"></p>
+
+            <div class="wps-job" data-job="convert" hidden>
+                <div class="wps-job__track"><div class="wps-job__fill"></div></div>
+                <p class="wps-job__text"></p>
+            </div>
+
+            <div class="wps-actions">
+                <button type="button" class="wps-btn wps-btn--primary" data-action="convert" <?php disabled( 0, $pending ); ?>>
+                    <?php
+                    echo esc_html(
+                        $pending > 0
+                            ? sprintf(
+                                /* translators: %d: pending count. */
+                                _n( 'Convertir %d imagen', 'Convertir %d imágenes', $pending, 'webp-studio' ),
+                                $pending
+                            )
+                            : __( 'Biblioteca convertida', 'webp-studio' )
+                    );
+                    ?>
+                </button>
+            </div>
+            <p class="wps-feedback" data-feedback="convert" role="status"></p>
+
+            <details class="wps-details">
+                <summary><?php esc_html_e( 'Última ejecución', 'webp-studio' ); ?></summary>
+                <table class="widefat striped">
+                    <tbody>
+                        <tr>
+                            <th scope="row"><?php esc_html_e( 'Convertidas', 'webp-studio' ); ?></th>
+                            <td data-run="processed"><?php echo esc_html( $status['processed'] ); ?></td>
+                        </tr>
+                        <tr>
+                            <th scope="row"><?php esc_html_e( 'Omitidas', 'webp-studio' ); ?></th>
+                            <td data-run="skipped"><?php echo esc_html( $status['skipped'] ); ?></td>
+                        </tr>
+                        <tr>
+                            <th scope="row"><?php esc_html_e( 'Última actualización', 'webp-studio' ); ?></th>
+                            <td data-run="updated"><?php echo esc_html( $status['updated'] ? $status['updated'] : __( 'Nunca', 'webp-studio' ) ); ?></td>
+                        </tr>
+                    </tbody>
+                </table>
+            </details>
+        </li>
+        <?php
+    }
+
+    /**
+     * Step 2: lighten heavy WebP.
+     *
+     * @param array $lighten Lightener progress.
+     */
+    private function render_step_lighten( array $lighten ) {
+        $max = (int) $lighten['maxSize'];
+
+        $this->step_open(
+            'lighten',
+            __( '2. Aligerar WebP pesados', 'webp-studio' ),
+            __( 'Vuelve a comprimir los WebP que pesan de más. No cambia sus URLs y guarda una copia de cada imagen principal.', 'webp-studio' )
+        );
+        ?>
+            <p class="wps-step__settings">
+                <?php
+                echo esc_html(
+                    $max > 0
+                        ? sprintf(
+                            /* translators: 1: quality, 2: max size in px. */
+                            __( 'Se usará calidad %1$d y un tamaño máximo de %2$d px.', 'webp-studio' ),
+                            (int) $lighten['quality'],
+                            $max
+                        )
+                        : sprintf(
+                            /* translators: %d: quality. */
+                            __( 'Se usará calidad %d y sin límite de tamaño.', 'webp-studio' ),
+                            (int) $lighten['quality']
+                        )
+                );
+                if ( 0 === $max ) {
+                    echo ' ';
+                    esc_html_e( 'Si quieres reducir también las dimensiones, define el Tamaño máximo en Ajustes.', 'webp-studio' );
+                }
+                ?>
+            </p>
+
+            <div class="wps-job" data-job="lighten">
+                <div class="wps-job__track"><div class="wps-job__fill"></div></div>
+                <p class="wps-job__text" data-lighten="text" aria-live="polite"></p>
+            </div>
+
+            <div class="wps-actions">
+                <button type="button" class="wps-btn wps-btn--primary" data-lighten-action="start">
+                    <?php esc_html_e( 'Revisar y aligerar', 'webp-studio' ); ?>
+                </button>
+                <button type="button" class="wps-btn" data-lighten-action="stop" hidden>
+                    <?php esc_html_e( 'Detener', 'webp-studio' ); ?>
+                </button>
+            </div>
+            <p class="wps-feedback" data-feedback="lighten" role="status"></p>
+
+            <details class="wps-details" data-lighten="undo-box">
+                <summary><?php esc_html_e( 'Deshacer', 'webp-studio' ); ?></summary>
+                <p class="wps-card__hint"><?php esc_html_e( 'Devuelve cada imagen principal a como estaba antes de aligerarla, usando su copia.', 'webp-studio' ); ?></p>
+                <div class="wps-actions">
+                    <button type="button" class="wps-btn" data-lighten-action="restore"></button>
+                </div>
+            </details>
+        </li>
+        <?php
+    }
+
+    /**
+     * Step 3: update links.
+     *
+     * @param array $state Queue progress.
+     */
+    private function render_step_links( array $state ) {
         $counts  = $state['counts'];
         $pending = (int) $counts['pending'];
-
-        // Done plus skipped accounts for every entry the worker has touched.
-        // Progress is expressed against that, not against pending, so a value
-        // that stays pending forever because its WebP does not exist yet never
-        // reads as "0% done".
         $handled = (int) $counts['done'] + (int) $counts['skipped'] + (int) $counts['failed'];
         $total   = $handled + $pending;
         $percent = $total > 0 ? (int) round( ( $handled / $total ) * 100 ) : 0;
+        $ready   = ! empty( $state['tablesReady'] );
 
-        $purge = isset( $state['purge'] ) ? $state['purge'] : array(
-            'pending'     => 0,
-            'waiting'     => 0,
-            'ready'       => false,
-            'blocker'     => 'scan_incomplete',
-            'openRewrite' => 0,
+        $this->step_open(
+            'links',
+            __( '3. Actualizar enlaces', 'webp-studio' ),
+            __( 'Cambia dentro del contenido las direcciones .jpg y .png por su .webp. Cada cambio se puede deshacer.', 'webp-studio' ),
+            'data-queue="card"'
         );
         ?>
-        <div class="wps-card wps-queue" data-queue="card">
-            <h2><?php esc_html_e( 'URLs dentro del contenido', 'webp-studio' ); ?></h2>
-            <p class="wps-card__hint">
-                <?php esc_html_e( 'Al convertir, el archivo original se conserva hasta que se compruebe que ya nadie lo usa. Esta cola busca esas referencias dentro de los posts, los campos personalizados y las opciones, y cambia solo la extensión de las que tienen un adjunto local cuyo WebP existe en el servidor. Las imágenes alojadas en otros dominios no se tocan.', 'webp-studio' ); ?>
-            </p>
-
-            <?php if ( ! $state['tablesReady'] ) : ?>
-                <div class="wps-notice wps-notice--warning">
-                    <p><?php esc_html_e( 'Las tablas de la cola todavía no están creadas. Pulsa "Crear tablas" para intentarlo.', 'webp-studio' ); ?></p>
-                </div>
-            <?php endif; ?>
-
-            <div class="wps-grid wps-grid--thirds">
-                <div class="wps-metric wps-metric--pending">
-                    <span class="wps-metric__value" data-queue="pending"><?php echo esc_html( $pending ); ?></span>
-                    <span class="wps-metric__label"><?php esc_html_e( 'Pendientes', 'webp-studio' ); ?></span>
-                </div>
-                <div class="wps-metric wps-metric--done">
-                    <span class="wps-metric__value" data-queue="done"><?php echo esc_html( (int) $counts['done'] ); ?></span>
-                    <span class="wps-metric__label"><?php esc_html_e( 'Reescritas', 'webp-studio' ); ?></span>
-                </div>
-                <div class="wps-metric">
-                    <span class="wps-metric__value" data-queue="replacements"><?php echo esc_html( (int) $state['replacements'] ); ?></span>
-                    <span class="wps-metric__label"><?php esc_html_e( 'URLs cambiadas', 'webp-studio' ); ?></span>
+            <div class="wps-notice wps-notice--warning" data-queue="tables-notice" <?php echo $ready ? 'hidden' : ''; ?>>
+                <p><?php esc_html_e( 'Faltan las tablas donde se guarda este trabajo.', 'webp-studio' ); ?></p>
+                <div class="wps-actions">
+                    <button type="button" class="wps-btn wps-btn--primary" data-queue-action="install">
+                        <?php esc_html_e( 'Crear tablas', 'webp-studio' ); ?>
+                    </button>
                 </div>
             </div>
 
-            <div class="wps-job">
-                <div class="wps-job__track">
-                    <div class="wps-job__fill" data-queue="fill" style="width:<?php echo esc_attr( $percent ); ?>%"></div>
-                </div>
+            <div class="wps-grid wps-grid--metrics">
+                <?php
+                $this->metric( __( 'Por actualizar', 'webp-studio' ), $pending, 'data-queue="pending"', 'wps-metric--pending' );
+                $this->metric( __( 'Actualizadas', 'webp-studio' ), (int) $counts['done'], 'data-queue="done"', 'wps-metric--done' );
+                $this->metric( __( 'URLs cambiadas', 'webp-studio' ), (int) $state['replacements'], 'data-queue="replacements"' );
+                ?>
+            </div>
+
+            <div class="wps-job" data-queue="job" <?php echo $total > 0 ? '' : 'hidden'; ?>>
+                <div class="wps-job__track"><div class="wps-job__fill" data-queue="fill" style="width:<?php echo esc_attr( $percent ); ?>%"></div></div>
                 <p class="wps-job__text" data-queue="progress">
                     <?php
                     printf(
@@ -803,48 +889,54 @@ class WP_Image_WebP_Converter_Admin {
             </div>
 
             <div class="wps-actions">
-                <button type="button" class="wps-btn" data-queue-action="install" <?php echo $state['tablesReady'] ? 'hidden' : ''; ?>>
-                    <?php esc_html_e( 'Crear tablas', 'webp-studio' ); ?>
+                <button type="button" class="wps-btn <?php echo $pending > 0 ? '' : 'wps-btn--primary'; ?>" data-queue-action="enqueue">
+                    <?php esc_html_e( 'Buscar enlaces antiguos', 'webp-studio' ); ?>
                 </button>
-                <button type="button" class="wps-btn wps-btn--primary" data-queue-action="enqueue">
-                    <?php esc_html_e( 'Escanear y encolar', 'webp-studio' ); ?>
-                </button>
-                <button type="button" class="wps-btn" data-queue-action="process" <?php disabled( 0, $pending ); ?>>
-                    <?php esc_html_e( 'Reescribir ahora', 'webp-studio' ); ?>
+                <button type="button" class="wps-btn <?php echo $pending > 0 ? 'wps-btn--primary' : ''; ?>" data-queue-action="process" <?php disabled( 0, $pending ); ?>>
+                    <?php
+                    echo esc_html(
+                        $pending > 0
+                            ? sprintf(
+                                /* translators: %d: entries to update. */
+                                _n( 'Actualizar %d entrada', 'Actualizar %d entradas', $pending, 'webp-studio' ),
+                                $pending
+                            )
+                            : __( 'Actualizar entradas', 'webp-studio' )
+                    );
+                    ?>
                 </button>
             </div>
+            <p class="wps-feedback" data-feedback="links" role="status"></p>
 
-            <div class="wps-actions">
-                <label class="wps-radio">
+            <details class="wps-details">
+                <summary><?php esc_html_e( 'Opciones avanzadas', 'webp-studio' ); ?></summary>
+
+                <label class="wps-check">
                     <input type="checkbox" data-queue-option="dry_run" />
-                    <?php esc_html_e( 'Simulación: contar y reportar sin escribir nada', 'webp-studio' ); ?>
+                    <?php esc_html_e( 'Simular: contar sin cambiar nada', 'webp-studio' ); ?>
                 </label>
-                <label class="wps-radio">
+                <label class="wps-check">
                     <input type="checkbox" data-queue-option="restart" />
-                    <?php esc_html_e( 'Empezar el escaneo desde el principio', 'webp-studio' ); ?>
+                    <?php esc_html_e( 'Empezar la búsqueda desde cero', 'webp-studio' ); ?>
                 </label>
-                <label class="wps-radio">
+                <label class="wps-check">
                     <input type="checkbox" data-queue-option="include_revisions" />
                     <?php esc_html_e( 'Incluir revisiones', 'webp-studio' ); ?>
                 </label>
-            </div>
 
-            <p class="wps-feedback" data-queue="feedback" role="status"></p>
+                <p class="wps-card__hint" data-queue="summary">
+                    <?php
+                    printf(
+                        /* translators: 1: skipped count, 2: failed count, 3: scan phase. */
+                        esc_html__( '%1$d omitidas, %2$d con error. Búsqueda: %3$s.', 'webp-studio' ),
+                        (int) $counts['skipped'],
+                        (int) $counts['failed'],
+                        esc_html( $this->queue_phase_label( $state ) )
+                    );
+                    ?>
+                </p>
 
-            <p class="wps-card__hint" data-queue="summary">
-                <?php
-                printf(
-                    /* translators: 1: skipped count, 2: failed count, 3: scan phase. */
-                    esc_html__( '%1$d omitidas, %2$d con error. Escaneo: %3$s.', 'webp-studio' ),
-                    (int) $counts['skipped'],
-                    (int) $counts['failed'],
-                    esc_html( $this->queue_phase_label( $state ) )
-                );
-                ?>
-            </p>
-
-            <?php if ( ! empty( $state['reasons'] ) ) : ?>
-                <table class="widefat striped">
+                <table class="widefat striped" data-queue="reasons" <?php echo empty( $state['reasons'] ) ? 'hidden' : ''; ?>>
                     <tbody>
                         <?php foreach ( $state['reasons'] as $reason ) : ?>
                             <tr>
@@ -854,137 +946,208 @@ class WP_Image_WebP_Converter_Admin {
                         <?php endforeach; ?>
                     </tbody>
                 </table>
-            <?php endif; ?>
 
-            <h3><?php esc_html_e( 'Originales pendientes de borrar', 'webp-studio' ); ?></h3>
-
-            <p class="wps-card__hint">
-                <?php esc_html_e( 'Borrar un original ahora dejaría rotas las imágenes que un post todavía apunta a: la URL .jpg se escribe en el contenido cuando se guarda la entrada, que es después de convertir la imagen. Por eso el borrado no es inmediato. Primero se revisa todo el contenido, se reescriben las URLs que quedan y solo después se comprueba, original por original, que nada lo sigue usando. Lo que no se puede comprobar no se borra.', 'webp-studio' ); ?>
-            </p>
-
-            <div class="wps-grid wps-grid--thirds">
-                <div class="wps-metric wps-metric--pending">
-                    <span class="wps-metric__value" data-queue="purge-pending"><?php echo esc_html( (int) $purge['pending'] ); ?></span>
-                    <span class="wps-metric__label"><?php esc_html_e( 'Pendientes de borrar', 'webp-studio' ); ?></span>
-                </div>
-                <div class="wps-metric">
-                    <span class="wps-metric__value" data-queue="purge-waiting"><?php echo esc_html( (int) $purge['waiting'] ); ?></span>
-                    <span class="wps-metric__label"><?php esc_html_e( 'En espera (en uso, compartidos o sin WebP)', 'webp-studio' ); ?></span>
-                </div>
-                <div class="wps-metric">
-                    <span class="wps-metric__value" data-queue="purge-deleted"><?php echo esc_html( isset( $state['purgeLogTotal'] ) ? (int) $state['purgeLogTotal'] : 0 ); ?></span>
-                    <span class="wps-metric__label"><?php esc_html_e( 'Ya eliminados', 'webp-studio' ); ?></span>
-                </div>
-            </div>
-
-            <?php
-            // Both notices are always rendered and toggled with `hidden`, never
-            // omitted. A card that only prints them when they apply cannot show
-            // them later without a full page reload, and the whole point is that
-            // the button explains its own refusal the moment it is pressed.
-            $blocked = ( ! empty( $purge['pending'] ) && empty( $purge['ready'] ) );
-            ?>
-            <div class="wps-notice wps-notice--warning" data-queue="purge-blocked" <?php echo $blocked ? '' : 'hidden'; ?>>
-                <p>
+                <p class="wps-card__hint" data-queue="last" <?php echo $state['last'] ? '' : 'hidden'; ?>>
                     <?php
-                        if ( 'rewrite_pending' === $purge['blocker'] ) {
-                            printf(
-                                /* translators: %d: pending rewrite entries. */
-                                esc_html__( 'Quedan %d entradas de reescritura sin terminar. Vuelve a escanear desde el principio y ejecuta "Reescribir ahora": hasta que la reescritura no esté hecha no se puede comprobar ningún original.', 'webp-studio' ),
-                                (int) $purge['openRewrite']
-                            );
-                        } elseif ( 'content_changed' === $purge['blocker'] ) {
-                            esc_html_e( 'Se acaba de reescribir contenido, así que la revisión anterior ya no describe lo que hay guardado. Vuelve a escanear desde el principio y después podrás verificar los originales.', 'webp-studio' );
-                        } elseif ( 'options_skipped' === $purge['blocker'] ) {
-                            esc_html_e( 'No se puede comprobar nada todavía: el escaneo se hizo sin revisar las opciones del sitio. Vuelve a escanear con la revisión de opciones activada.', 'webp-studio' );
-                        } elseif ( ! empty( $purge['blocker'] ) && 'scan_incomplete' !== $purge['blocker'] ) {
-                            printf(
-                                /* translators: %s: technical reason. */
-                                esc_html__( 'La última revisión del contenido falló (%s), así que no se borrará nada. Vuelve a escanear para rehacerla.', 'webp-studio' ),
-                                esc_html( $purge['blocker'] )
-                            );
-                        } else {
-                            esc_html_e( 'Aún no se ha terminado de revisar todo el contenido del sitio, así que no se borrará nada todavía. Pulsa "Escanear y encolar" y deja que termine antes de verificar.', 'webp-studio' );
-                        }
+                    if ( $state['last'] ) {
+                        printf(
+                            /* translators: 1: entry id, 2: replacements count, 3: date. */
+                            esc_html__( 'Último cambio: entrada #%1$d, %2$d URLs, %3$s.', 'webp-studio' ),
+                            (int) $state['last']['queueId'],
+                            (int) $state['last']['replacements'],
+                            esc_html( $state['last']['createdAt'] )
+                        );
+                    }
                     ?>
                 </p>
-            </div>
-
-            <p class="wps-card__hint" data-queue="purge-open" <?php echo empty( $purge['openRewrite'] ) ? 'hidden' : ''; ?>>
-                <?php
-                printf(
-                    /* translators: %d: pending rewrite entries. */
-                    esc_html__( 'Quedan %d entradas de reescritura sin terminar. Mientras las haya no se borra ningún original, porque un contenido que todavía apunta al .jpg se quedaría sin imagen.', 'webp-studio' ),
-                    (int) $purge['openRewrite']
-                );
-                ?>
-            </p>
-
-            <div class="wps-actions">
-                <button type="button" class="wps-btn wps-btn--primary" data-queue-action="purge-originals"
-                    <?php disabled( 0, (int) $purge['pending'] ); ?>>
-                    <?php esc_html_e( 'Verificar y borrar originales', 'webp-studio' ); ?>
-                </button>
-            </div>
-
-            <p class="wps-card__hint" data-queue="refs-at">
-                <?php
-                if ( ! empty( $state['refs']['at'] ) ) {
-                    printf(
-                        /* translators: %s: date of the last complete content review. */
-                        esc_html__( 'Última revisión completa del contenido: %s. Lo que se guardó después de esa fecha todavía no está comprobado.', 'webp-studio' ),
-                        esc_html( $state['refs']['at'] )
-                    );
-                } else {
-                    esc_html_e( 'Todavía no se ha hecho ninguna revisión completa del contenido, así que no hay nada comprobado que permita borrar.', 'webp-studio' );
-                }
-                ?>
-            </p>
-
-            <p class="wps-card__hint">
-                <?php esc_html_e( 'Cada original se comprueba por separado contra todo el contenido del sitio, incluidas las miniaturas: si el nombre en miniatura (-300x200) está en algún sitio, el original entero se conserva. Esta operación no borra el historial de la cola ni deshace reescrituras anteriores.', 'webp-studio' ); ?>
-            </p>
-
-            <p class="wps-feedback" data-queue="purge-feedback" role="status"></p>
-
-            <h3><?php esc_html_e( 'Reversión', 'webp-studio' ); ?></h3>
-            <p class="wps-card__hint">
-                <?php esc_html_e( 'Cada cambio guarda el valor anterior completo, así que deshacer restaura el contenido exactamente como estaba. El historial es permanente hasta que lo purgues.', 'webp-studio' ); ?>
-            </p>
-
-            <?php if ( $state['last'] ) : ?>
-                <p class="wps-card__hint" data-queue="last">
-                    <?php
-                    printf(
-                        /* translators: 1: entry id, 2: replacements count, 3: date. */
-                        esc_html__( 'Último cambio: entrada #%1$d, %2$d URLs, %3$s.', 'webp-studio' ),
-                        (int) $state['last']['queueId'],
-                        (int) $state['last']['replacements'],
-                        esc_html( $state['last']['createdAt'] )
-                    );
-                    ?>
-                </p>
-            <?php endif; ?>
-
-            <div class="wps-actions">
-                <button type="button" class="wps-btn" data-queue-action="rollback" <?php disabled( 0, (int) $state['logOpen'] ); ?>>
-                    <?php esc_html_e( 'Deshacer la última entrada', 'webp-studio' ); ?>
-                </button>
-                <button type="button" class="wps-btn wps-btn--danger" data-queue-action="purge-step-1">
-                    <?php esc_html_e( 'Purgar historial', 'webp-studio' ); ?>
-                </button>
-            </div>
-
-            <div class="wps-notice wps-notice--warning" data-queue="purge" hidden>
-                <p data-queue="purge-text"><?php esc_html_e( 'ATENCIÓN: al purgar el historial se pierde la posibilidad de deshacer las reescrituras. Las imágenes seguirán en WebP y el contenido no volverá atrás por sí solo. Es la única acción de esta pantalla que no se puede deshacer.', 'webp-studio' ); ?></p>
                 <div class="wps-actions">
-                    <button type="button" class="wps-btn wps-btn--danger" data-queue-action="purge-step-2">
-                        <?php esc_html_e( 'Sí, purgar el historial', 'webp-studio' ); ?>
-                    </button>
-                    <button type="button" class="wps-btn" data-queue-action="purge-cancel">
-                        <?php esc_html_e( 'Cancelar', 'webp-studio' ); ?>
+                    <button type="button" class="wps-btn" data-queue-action="rollback" <?php disabled( 0, (int) $state['logOpen'] ); ?>>
+                        <?php esc_html_e( 'Deshacer el último cambio', 'webp-studio' ); ?>
                     </button>
                 </div>
+            </details>
+        </li>
+        <?php
+    }
+
+    /**
+     * Step 4: free space. The only irreversible one.
+     *
+     * @param array $state   Queue progress.
+     * @param array $lighten Lightener progress.
+     * @param array $options Saved options.
+     */
+    private function render_step_free( array $state, array $lighten, array $options ) {
+        $purge   = $state['purge'];
+        $key     = $this->purge_blocker_key( $purge );
+        $texts   = $this->purge_blocker_strings();
+        $blocked = '';
+
+        if ( '' !== $key ) {
+            $blocked = isset( $texts[ $key ] ) ? $texts[ $key ] : $texts['other'];
+            $blocked = false !== strpos( $blocked, '%s' )
+                ? sprintf( $blocked, $key )
+                : sprintf( $blocked, (int) $purge['openRewrite'] );
+        }
+
+        $this->step_open(
+            'free',
+            __( '4. Liberar espacio', 'webp-studio' ),
+            __( 'Borra archivos que ya no se usan.', 'webp-studio' )
+        );
+        ?>
+            <section class="wps-subsection" aria-labelledby="wps-originals-title">
+                <h3 id="wps-originals-title"><?php esc_html_e( 'Originales sin uso', 'webp-studio' ); ?></h3>
+                <p class="wps-card__hint">
+                    <?php esc_html_e( 'Un original solo se borra cuando se comprueba que ningún contenido lo usa, ni siquiera en miniatura.', 'webp-studio' ); ?>
+                </p>
+
+                <div class="wps-grid wps-grid--metrics">
+                    <?php
+                    $this->metric( __( 'Por borrar', 'webp-studio' ), (int) $purge['pending'], 'data-queue="purge-pending"', 'wps-metric--pending' );
+                    $this->metric( __( 'En espera', 'webp-studio' ), (int) $purge['waiting'], 'data-queue="purge-waiting"' );
+                    $this->metric( __( 'Borrados', 'webp-studio' ), isset( $state['purgeLogTotal'] ) ? (int) $state['purgeLogTotal'] : 0, 'data-queue="purge-deleted"' );
+                    ?>
+                </div>
+
+                <p class="wps-card__hint">
+                    <?php
+                    echo esc_html(
+                        empty( $options['delete_original'] )
+                            ? __( 'El borrado automático está desactivado: solo se borra si pulsas este botón.', 'webp-studio' )
+                            : __( 'También se borran solos en segundo plano cuando se comprueba que nadie los usa.', 'webp-studio' )
+                    );
+                    ?>
+                    <?php esc_html_e( 'En espera: siguen en uso, comparten archivo o les falta el WebP.', 'webp-studio' ); ?>
+                </p>
+
+                <div class="wps-notice wps-notice--warning" data-queue="purge-blocked" <?php echo '' !== $key ? '' : 'hidden'; ?>>
+                    <p data-queue="purge-blocked-text"><?php echo esc_html( $blocked ); ?></p>
+                </div>
+
+                <p class="wps-card__hint" data-queue="refs-at">
+                    <?php
+                    if ( ! empty( $state['refs']['at'] ) ) {
+                        echo esc_html( sprintf( $this->strings()['refsAt'], $state['refs']['at'] ) );
+                    } else {
+                        echo esc_html( $this->strings()['refsNone'] );
+                    }
+                    ?>
+                </p>
+
+                <div class="wps-actions">
+                    <button type="button" class="wps-btn wps-btn--danger" data-queue-action="purge-originals" <?php disabled( 0, (int) $purge['pending'] ); ?>>
+                        <?php esc_html_e( 'Comprobar y borrar originales', 'webp-studio' ); ?>
+                    </button>
+                    <button type="button" class="wps-btn" data-queue-action="purge-simulate" <?php disabled( 0, (int) $purge['pending'] ); ?>>
+                        <?php esc_html_e( 'Simular', 'webp-studio' ); ?>
+                    </button>
+                </div>
+                <p class="wps-feedback" data-feedback="originals" role="status"></p>
+            </section>
+
+            <section class="wps-subsection" aria-labelledby="wps-backups-title">
+                <h3 id="wps-backups-title"><?php esc_html_e( 'Copias de aligerado', 'webp-studio' ); ?></h3>
+                <p class="wps-card__hint" data-lighten="backups"></p>
+                <p class="wps-card__hint">
+                    <?php esc_html_e( 'Al borrarlas ya no podrás deshacer el aligerado, y pueden ser la única versión en calidad completa.', 'webp-studio' ); ?>
+                </p>
+                <div class="wps-actions">
+                    <button type="button" class="wps-btn wps-btn--danger" data-lighten-action="purge">
+                        <?php esc_html_e( 'Borrar copias', 'webp-studio' ); ?>
+                    </button>
+                </div>
+                <p class="wps-feedback" data-feedback="backups" role="status"></p>
+            </section>
+
+            <details class="wps-details">
+                <summary><?php esc_html_e( 'Historial de enlaces', 'webp-studio' ); ?></summary>
+                <p class="wps-card__hint">
+                    <?php esc_html_e( 'Guarda el valor anterior de cada enlace cambiado para poder deshacerlo. Si lo purgas, las imágenes siguen en WebP pero los enlaces ya no podrán volver atrás.', 'webp-studio' ); ?>
+                </p>
+                <div class="wps-actions">
+                    <button type="button" class="wps-btn wps-btn--danger" data-queue-action="purge-step-1" <?php disabled( 0, (int) $state['logTotal'] ); ?>>
+                        <?php esc_html_e( 'Purgar historial', 'webp-studio' ); ?>
+                    </button>
+                </div>
+
+                <div class="wps-notice wps-notice--warning" data-queue="purge" hidden>
+                    <p><?php esc_html_e( 'Se perderá la posibilidad de deshacer los cambios de enlaces. No se puede deshacer.', 'webp-studio' ); ?></p>
+                    <div class="wps-actions">
+                        <button type="button" class="wps-btn wps-btn--danger" data-queue-action="purge-step-2">
+                            <?php esc_html_e( 'Sí, purgar el historial', 'webp-studio' ); ?>
+                        </button>
+                        <button type="button" class="wps-btn" data-queue-action="purge-cancel">
+                            <?php esc_html_e( 'Cancelar', 'webp-studio' ); ?>
+                        </button>
+                    </div>
+                </div>
+                <p class="wps-feedback" data-feedback="history" role="status"></p>
+            </details>
+        </li>
+        <?php
+    }
+
+    /**
+     * Actividad: one card.
+     *
+     * @param array $status Status payload.
+     */
+    private function render_activity_panel( array $status ) {
+        $options = $this->plugin->get_options();
+        $history = $this->plugin->get_history_entries( 10 );
+        $total   = count( $this->plugin->get_history_entries( PHP_INT_MAX ) );
+        ?>
+        <div class="wps-card">
+            <h2><?php esc_html_e( 'Registro de actividad', 'webp-studio' ); ?></h2>
+
+            <label class="wps-check">
+                <input type="checkbox" data-action="toggle-activity" aria-describedby="wps-activity-hint"
+                    <?php checked( ! empty( $options['activity_log'] ) ); ?> />
+                <?php esc_html_e( 'Registrar también las conversiones correctas', 'webp-studio' ); ?>
+            </label>
+            <p class="wps-field__hint" id="wps-activity-hint">
+                <?php esc_html_e( 'Los avisos y errores se registran siempre.', 'webp-studio' ); ?>
+            </p>
+            <p class="wps-feedback" data-feedback="activity" role="status"></p>
+
+            <ul class="wps-log">
+                <?php if ( empty( $history ) ) : ?>
+                    <li class="wps-log__empty"><?php esc_html_e( 'Todavía no hay actividad registrada.', 'webp-studio' ); ?></li>
+                <?php endif; ?>
+                <?php foreach ( $history as $entry ) : ?>
+                    <li class="wps-log__entry" data-level="<?php echo esc_attr( $entry['level'] ); ?>">
+                        <span class="wps-log__meta"><?php echo esc_html( $entry['time'] ); ?></span>
+                        <?php echo esc_html( $entry['message'] ); ?>
+                    </li>
+                <?php endforeach; ?>
+            </ul>
+
+            <div class="wps-actions">
+                <button type="button" class="wps-btn" data-action="more-log" data-page="1" <?php echo $total > 10 ? '' : 'hidden'; ?>>
+                    <?php esc_html_e( 'Ver más', 'webp-studio' ); ?>
+                </button>
+                <button type="button" class="wps-btn wps-btn--danger" data-action="clear-log">
+                    <?php esc_html_e( 'Vaciar registro', 'webp-studio' ); ?>
+                </button>
+            </div>
+
+            <div data-role="skips" <?php echo empty( $status['skips'] ) ? 'hidden' : ''; ?>>
+                <h3><?php esc_html_e( 'Motivos de omisión', 'webp-studio' ); ?></h3>
+                <ul class="wps-skips">
+                    <?php foreach ( (array) $status['skips'] as $reason ) : ?>
+                        <li>
+                            <?php
+                            printf(
+                                /* translators: 1: count, 2: reason description. */
+                                esc_html__( '%1$d — %2$s', 'webp-studio' ),
+                                (int) $reason['count'],
+                                esc_html( $reason['message'] )
+                            );
+                            ?>
+                        </li>
+                    <?php endforeach; ?>
+                </ul>
             </div>
         </div>
         <?php
@@ -1020,8 +1183,20 @@ class WP_Image_WebP_Converter_Admin {
      * @return string
      */
     private function queue_reason_label( $reason ) {
-        $labels = array(
-            'rewritten'         => __( 'Reescritas correctamente', 'webp-studio' ),
+        $labels = $this->queue_reason_labels();
+        $reason = (string) $reason;
+
+        return isset( $labels[ $reason ] ) ? $labels[ $reason ] : $reason;
+    }
+
+    /**
+     * All reason labels, also handed to the script so it can redraw the table.
+     *
+     * @return array
+     */
+    private function queue_reason_labels() {
+        return array(
+            'rewritten'         => __( 'Actualizadas correctamente', 'webp-studio' ),
             'no_local_attachment' => __( 'Sin adjunto local (imagen de otro dominio)', 'webp-studio' ),
             'no_webp_file'      => __( 'El archivo WebP todavía no existe', 'webp-studio' ),
             'unserializable'    => __( 'Valor serializado que no se puede leer', 'webp-studio' ),
@@ -1033,12 +1208,8 @@ class WP_Image_WebP_Converter_Admin {
             'rolled_back'       => __( 'Deshechas manualmente', 'webp-studio' ),
             'log_failed'        => __( 'No se pudo guardar el valor anterior', 'webp-studio' ),
             'write_failed'      => __( 'No se pudo escribir el nuevo valor', 'webp-studio' ),
-            'content_changed'   => __( 'El contenido cambió mientras se reescribía', 'webp-studio' ),
+            'content_changed'   => __( 'El contenido cambió mientras se actualizaba', 'webp-studio' ),
             'ambiguous_owner'   => __( 'Varios adjuntos reclaman el mismo archivo', 'webp-studio' ),
         );
-
-        $reason = (string) $reason;
-
-        return isset( $labels[ $reason ] ) ? $labels[ $reason ] : $reason;
     }
 }

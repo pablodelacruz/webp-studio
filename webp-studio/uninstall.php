@@ -64,6 +64,13 @@ while ( $wcfn_queue_scheduled ) {
     $wcfn_queue_scheduled = wp_next_scheduled( 'wp_image_webp_converter_queue_batch' );
 }
 
+// WebP lightener: job state, flag, lock and cron. The backups are NOT removed, neither
+// the files in uploads/webp-studio-backup nor the _wps_lighten_backup meta (see below).
+delete_option( 'wp_image_webp_converter_lighten' );
+delete_option( 'wp_image_webp_converter_lighten_active' );
+delete_option( 'wp_image_webp_converter_lighten_lock.lock' );
+wp_clear_scheduled_hook( 'wp_image_webp_converter_lighten_batch' );
+
 global $wpdb;
 
 // The queue and its history are plugin bookkeeping and hold no user content, so
@@ -85,6 +92,10 @@ $wpdb->query( "DELETE FROM {$wpdb->options} WHERE option_name LIKE 'wp\\_image\\
 // only; the image files and all other attachment metadata are left alone.
 //
 // _wps_source_file is kept on purpose: a reinstall needs it to map renamed files.
+//
+// _wps_lighten_backup is kept for the same reason, and so are the backup files: for
+// the lightened images they are the only master. Uninstalling must not make that
+// loss possible, and with the meta intact a reinstall can still restore them.
 $wpdb->query( "DELETE FROM {$wpdb->postmeta} WHERE meta_key IN ('_wp_image_webp_converted', '_wps_pending_purge', '_wps_purge_state')" );
 
 // Remove the plugin's own generated artifacts. These were created by this plugin, so

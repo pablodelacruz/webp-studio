@@ -3,7 +3,7 @@
  * Plugin Name:       WebP Studio
  * Plugin URI:        https://example.com/webp-studio
  * Description:       Convierte automáticamente JPEG, PNG y GIF a WebP y elimina el original, haciendo que WordPress sirva únicamente WebP. La conversión de imágenes existentes se ejecuta en segundo plano mediante WP-Cron.
- * Version:           2.1.7
+ * Version:           2.2.0
  * Requires at least: 5.0
  * Requires PHP:      7.0
  * Author:            Assistant
@@ -42,6 +42,13 @@ class WP_Image_WebP_Converter {
 
     const CONVERTED_META = '_wp_image_webp_converted';
     const MAX_PIXELS     = 40000000;
+
+    /**
+     * Highest quality ever encoded. Quality 100 makes ImageMagick write lossless
+     * WebP, which can weigh several times the JPEG it came from, and WordPress then
+     * keeps that mode for the thumbnails. 95 is always lossy.
+     */
+    const MAX_QUALITY = 95;
 
     /**
      * Visible activity history. Not autoloaded: it is only read on the settings page.
@@ -107,6 +114,13 @@ class WP_Image_WebP_Converter {
      */
     private $queue = null;
 
+    /**
+     * Lightener of WebP files that already exist.
+     *
+     * @var WP_Image_WebP_Converter_Lighten|null
+     */
+    private $lighten = null;
+
     public function __construct() {
         // Fail closed rather than silently doing nothing: an admin who cannot delete
         // source files would otherwise accumulate WebP duplicates forever.
@@ -159,6 +173,76 @@ class WP_Image_WebP_Converter {
         add_action( 'wp_ajax_wp_image_webp_converter_queue_rollback', array( $this, 'ajax_queue_rollback' ) );
         add_action( 'wp_ajax_wp_image_webp_converter_queue_purge', array( $this, 'ajax_queue_purge' ) );
         add_action( 'wp_ajax_wp_image_webp_converter_queue_purge_originals', array( $this, 'ajax_queue_purge_originals' ) );
+
+        // Lightening of existing WebP files: same reasoning for the boot priority.
+        add_action( 'plugins_loaded', array( $this, 'boot_lighten' ), 12 );
+
+        add_action( 'wp_ajax_wp_image_webp_converter_lighten_status', array( $this, 'ajax_lighten_status' ) );
+        add_action( 'wp_ajax_wp_image_webp_converter_lighten_start', array( $this, 'ajax_lighten_start' ) );
+        add_action( 'wp_ajax_wp_image_webp_converter_lighten_stop', array( $this, 'ajax_lighten_stop' ) );
+        add_action( 'wp_ajax_wp_image_webp_converter_lighten_batch', array( $this, 'ajax_lighten_batch' ) );
+        add_action( 'wp_ajax_wp_image_webp_converter_lighten_restore', array( $this, 'ajax_lighten_restore' ) );
+        add_action( 'wp_ajax_wp_image_webp_converter_lighten_purge', array( $this, 'ajax_lighten_purge' ) );
+
+        // A saved settings record must be re-read: the cached copy is the previous one.
+        add_action( 'update_option_' . self::OPTION_NAME, array( $this, 'reset_options_cache' ) );
+    }
+
+    /**
+     * Forgets the per-request options copy after the option was written.
+     */
+    public function reset_options_cache() {
+        $this->options_cache = null;
+    }
+
+    /**
+     * Loads and instantiates the WebP lightener.
+     *
+     * @return WP_Image_WebP_Converter_Lighten
+     */
+    public function boot_lighten() {
+        if ( $this->lighten instanceof WP_Image_WebP_Converter_Lighten ) {
+            return $this->lighten;
+        }
+
+        require_once __DIR__ . '/includes/class-wp-image-webp-converter-lighten.php';
+
+        $this->lighten = new WP_Image_WebP_Converter_Lighten( $this );
+
+        return $this->lighten;
+    }
+
+    /**
+     * The lightener, booting it on first use.
+     *
+     * @return WP_Image_WebP_Converter_Lighten
+     */
+    public function lighten() {
+        return $this->boot_lighten();
+    }
+
+    /**
+     * Quality as an integer between 0 and MAX_QUALITY.
+     *
+     * Clamped on the raw value, before any absint(): absint(-20) is 20.
+     *
+     * @param mixed $quality Raw quality.
+     * @return int
+     */
+    public static function clamp_quality( $quality ) {
+        return max( 0, min( self::MAX_QUALITY, (int) $quality ) );
+    }
+
+    /**
+     * Longest-side limit: 0 means no limit, anything else is kept within 320-10000.
+     *
+     * @param mixed $max_size Raw value.
+     * @return int
+     */
+    public static function clamp_max_size( $max_size ) {
+        $max_size = (int) $max_size;
+
+        return $max_size <= 0 ? 0 : max( 320, min( 10000, $max_size ) );
     }
 
     /**
@@ -254,6 +338,7 @@ class WP_Image_WebP_Converter {
         WP_CLI::add_command( 'webp-studio config', new WP_Image_WebP_Converter_CLI_Config( $this ) );
         WP_CLI::add_command( 'webp-studio queue', new WP_Image_WebP_Converter_CLI_Queue( $this ) );
         WP_CLI::add_command( 'webp-studio run', new WP_Image_WebP_Converter_CLI_Run( $this ) );
+        WP_CLI::add_command( 'webp-studio lighten', new WP_Image_WebP_Converter_CLI_Lighten( $this ) );
 
         return $cli;
     }
@@ -275,13 +360,21 @@ class WP_Image_WebP_Converter {
             // Clamp on the raw value, before absint(): absint(-20) is 20, so validating
             // afterwards would silently turn a negative into a usable quality.
             'quality'          => isset( $input['quality'] )
-                ? max( 0, min( 100, (int) $input['quality'] ) )
+                ? self::clamp_quality( $input['quality'] )
                 : 80,
+            // Absent means "keep": a form or a caller that does not know the field must
+            // not reset it.
+            'max_size'         => isset( $input['max_size'] )
+                ? self::clamp_max_size( $input['max_size'] )
+                : self::clamp_max_size( $previous['max_size'] ),
             'delete_original'  => isset( $input['delete_original'] ) ? absint( $input['delete_original'] ) : 0,
             // Retired: conversion is now started by its own action, not by a checkbox.
             'process_existing' => 0,
-            // Carried over, not read from the form: toggled from the diagnostics card.
-            'activity_log'     => ! empty( $previous['activity_log'] ) ? 1 : 0,
+            // Toggled from the diagnostics card, which sends it. Without reading the input
+            // the previous cached value always won and the toggle did nothing.
+            'activity_log'     => isset( $input['activity_log'] )
+                ? ( empty( $input['activity_log'] ) ? 0 : 1 )
+                : ( ! empty( $previous['activity_log'] ) ? 1 : 0 ),
         );
 
         // Warn before a destructive run is even possible, not after.
@@ -349,7 +442,7 @@ class WP_Image_WebP_Converter {
      * @param string $message Human-readable message.
      * @param array  $context Optional extra data (attachment id, filename, reason).
      */
-    private function history( $level, $message, $context = array() ) {
+    public function history( $level, $message, $context = array() ) {
         $entry = array(
             'time'    => current_time( 'mysql' ),
             'level'   => $level,
@@ -360,7 +453,7 @@ class WP_Image_WebP_Converter {
             $entry['context'] = $context;
         }
 
-        if ( ! $this->history_enabled() ) {
+        if ( ! $this->history_enabled( $level ) ) {
             $this->log( '[' . $level . '] ' . $message );
 
             return;
@@ -379,14 +472,19 @@ class WP_Image_WebP_Converter {
     }
 
     /**
-     * Whether the visible history is recorded.
+     * Whether an entry of this level is recorded.
      *
-     * Errors are always recorded. Routine informational entries require WP_DEBUG, so a
-     * production site does not accumulate noise.
+     * Warnings and errors are always recorded. Info and success entries need the
+     * activity-log toggle (or WP_DEBUG), so a quiet site does not accumulate noise.
      *
+     * @param string $level info|success|warning|error.
      * @return bool
      */
-    private function history_enabled() {
+    private function history_enabled( $level = 'info' ) {
+        if ( in_array( $level, array( 'warning', 'error' ), true ) ) {
+            return true;
+        }
+
         if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
             return true;
         }
@@ -435,7 +533,11 @@ class WP_Image_WebP_Converter {
         if ( is_array( $stored ) ) {
             // Fill in anything an older version never wrote, so a partially saved
             // record does not read as "off" for every missing key.
-            $this->options_cache = array_merge( self::default_options(), $stored );
+            // max_size defaults to 0 for a stored record: an install that predates the
+            // setting must not start shrinking images because it was updated.
+            $this->options_cache = array_merge( self::default_options(), array( 'max_size' => 0 ), $stored );
+            // A stored 100 is treated as the maximum.
+            $this->options_cache['quality'] = self::clamp_quality( $this->options_cache['quality'] );
 
             return $this->options_cache;
         }
@@ -487,7 +589,8 @@ class WP_Image_WebP_Converter {
     public static function default_options() {
         return array(
             'enabled'         => 1,
-            'quality'         => 80,
+            'quality'         => 88,
+            'max_size'        => 1600,
             'delete_original' => 1,
             'activity_log'    => 1,
         );
@@ -545,7 +648,7 @@ class WP_Image_WebP_Converter {
      * @param string $relative Path relative to the uploads base dir.
      * @return string
      */
-    private function abs_path( $relative ) {
+    public function abs_path( $relative ) {
         $uploads = wp_upload_dir();
 
         return trailingslashit( $uploads['basedir'] ) . ltrim( $relative, '/' );
@@ -625,6 +728,13 @@ class WP_Image_WebP_Converter {
             }
 
             if ( 'image/webp' === $post->post_mime_type ) {
+                // A WebP uploaded as such is lightened like the library ones. It must not
+                // break the upload response, which is already on its way.
+                try {
+                    $this->lighten()->lighten_attachment( $attachment_id );
+                } catch ( \Throwable $e ) {
+                    $this->log( 'Lighten failed for upload ' . $attachment_id . ': ' . $e->getMessage() );
+                }
                 continue;
             }
 
@@ -727,7 +837,8 @@ class WP_Image_WebP_Converter {
         $source      = $this->abs_path( $relative );
         $base        = substr( $relative, 0, -strlen( $ext[0] ) );
         $mime        = get_post_mime_type( $attachment_id );
-        $quality     = isset( $options['quality'] ) ? (int) $options['quality'] : 80;
+        $quality     = self::clamp_quality( isset( $options['quality'] ) ? $options['quality'] : 80 );
+        $max_size    = isset( $options['max_size'] ) ? self::clamp_max_size( $options['max_size'] ) : 0;
         $source_size = 0;
         $adopt       = false;
 
@@ -790,9 +901,18 @@ class WP_Image_WebP_Converter {
             $webp_abs = $this->abs_path( $webp_relative );
 
             // The target was proven not to exist, so removing it on failure is safe.
-            if ( ! $this->encode_webp( $source, $webp_abs, $mime, $quality ) ) {
+            if ( ! $this->encode_webp( $source, $webp_abs, $mime, $quality, $max_size ) ) {
                 @unlink( $webp_abs ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
                 $this->skip( $attachment_id, 'encode_failed', __( 'Falló la codificación; el original se conservó.', 'webp-studio' ) );
+                return false;
+            }
+
+            // A WebP that does not weigh less is no gain (flat PNGs and GIFs often come
+            // out bigger). Not applied to an adopted file: there is no source to beat.
+            clearstatcache( true, $webp_abs );
+            if ( $source_size > 0 && (int) filesize( $webp_abs ) >= $source_size ) {
+                @unlink( $webp_abs ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+                $this->skip( $attachment_id, 'webp_larger', __( 'El WebP no pesa menos que el original, así que se conserva el original.', 'webp-studio' ) );
                 return false;
             }
         }
@@ -1062,13 +1182,16 @@ class WP_Image_WebP_Converter {
      * @param string $source     Absolute source path.
      * @param string $target     Absolute WebP target path.
      * @param string $mime       Source MIME type.
-     * @param int    $quality    WebP quality 0-100.
+     * @param int    $quality    WebP quality, kept within 0-MAX_QUALITY.
+     * @param int    $max_size   Longest side in px; 0 keeps the size. Never enlarges.
      * @return bool
      */
-    private function encode_webp( $source, $target, $mime, $quality ) {
+    public function encode_webp( $source, $target, $mime, $quality, $max_size = 0 ) {
         if ( ! in_array( $mime, self::SUPPORTED_MIMES, true ) ) {
             return false;
         }
+
+        $quality = self::clamp_quality( $quality );
 
         // GD cannot encode palette images to WebP: imagewebp() reports success while
         // writing a 0-byte file. Most GIFs and some PNGs are palette images, so
@@ -1099,7 +1222,20 @@ class WP_Image_WebP_Converter {
                 return false;
             }
 
-            $editor->set_quality( (int) $quality );
+            $editor->set_quality( $quality );
+
+            if ( $max_size > 0 ) {
+                $dims = $editor->get_size();
+
+                if ( ! empty( $dims['width'] ) && max( (int) $dims['width'], (int) $dims['height'] ) > $max_size ) {
+                    $resized = $editor->resize( $max_size, $max_size, false );
+
+                    if ( is_wp_error( $resized ) ) {
+                        $this->log( 'Editor resize failed: ' . $resized->get_error_message() );
+                        return false;
+                    }
+                }
+            }
 
             // WordPress resets the quality inside save() whenever the output mime
             // differs from the source mime: get_output_format() calls set_quality()
@@ -1108,14 +1244,12 @@ class WP_Image_WebP_Converter {
             // everything is encoded at whatever the site default is. The filter is
             // evaluated inside _save(), after that reset.
             $apply_quality = function () use ( $quality ) {
-                return (int) $quality;
+                return $quality;
             };
             add_filter( 'wp_editor_set_quality', $apply_quality, 999 );
 
             // Pass the destination explicitly so the editor does not append its own suffix.
             $saved = $editor->save( $target, 'image/webp' );
-
-            remove_filter( 'wp_editor_set_quality', $apply_quality, 999 );
 
             if ( is_wp_error( $saved ) ) {
                 $this->log( 'Editor save failed: ' . $saved->get_error_message() );
@@ -1133,6 +1267,11 @@ class WP_Image_WebP_Converter {
                 }
             }
         } finally {
+            // In finally: an exception or an early return must not leave the filter on.
+            if ( isset( $apply_quality ) ) {
+                remove_filter( 'wp_editor_set_quality', $apply_quality, 999 );
+            }
+
             if ( $temp && file_exists( $temp ) ) {
                 @unlink( $temp ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
             }
@@ -1151,7 +1290,7 @@ class WP_Image_WebP_Converter {
      * @param string $path Candidate WebP path.
      * @return bool
      */
-    private function webp_is_valid( $path ) {
+    public function webp_is_valid( $path ) {
         if ( ! file_exists( $path ) ) {
             return false;
         }
@@ -1626,7 +1765,7 @@ class WP_Image_WebP_Converter {
      * output size, rather than trusting that it does.
      *
      * @param string $source  Absolute source path.
-     * @param int    $quality Quality 0-100.
+     * @param int    $quality Quality 0-MAX_QUALITY.
      * @return string|false Path to a temporary WebP, or false.
      */
     public function encode_preview( $source, $quality ) {
@@ -1635,10 +1774,11 @@ class WP_Image_WebP_Converter {
             return false;
         }
 
-        $editor->set_quality( (int) $quality );
+        $quality = self::clamp_quality( $quality );
+        $editor->set_quality( $quality );
 
         $apply_quality = function () use ( $quality ) {
-            return (int) $quality;
+            return $quality;
         };
         add_filter( 'wp_editor_set_quality', $apply_quality, 999 );
 
@@ -1778,7 +1918,7 @@ class WP_Image_WebP_Converter {
         $this->require_nonce();
 
         $quality = isset( $_REQUEST['quality'] )
-            ? max( 0, min( 100, absint( $_REQUEST['quality'] ) ) )
+            ? self::clamp_quality( absint( $_REQUEST['quality'] ) )
             : 80;
 
         // The preview re-encodes the plugin's own sample, not a real attachment.
@@ -2295,7 +2435,7 @@ class WP_Image_WebP_Converter {
         }
 
         if ( 'refs_incomplete' === $result['reason'] ) {
-            return __( 'No se ha borrado nada: todavía no se ha revisado todo el contenido del sitio, así que no es posible demostrar que esos originales estén libres. Ejecuta "Escanear y encolar" hasta que termine.', 'webp-studio' );
+            return __( 'No se ha borrado nada: todavía no se ha revisado todo el contenido del sitio, así que no es posible demostrar que esos originales estén libres. Pulsa "Buscar enlaces antiguos" y espera a que termine.', 'webp-studio' );
         }
 
         if ( 'empty' === $result['reason'] ) {
@@ -2319,6 +2459,161 @@ class WP_Image_WebP_Converter {
             (int) $result['purged'],
             (int) $result['waiting']
         );
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Lightening of existing WebP                                         */
+    /* ------------------------------------------------------------------ */
+
+    /**
+     * Job and backup figures for the screen.
+     */
+    public function ajax_lighten_status() {
+        $this->require_nonce();
+
+        wp_send_json_success( array( 'progress' => $this->lighten()->get_progress() ) );
+    }
+
+    /**
+     * Starts the background job. It only schedules: the screen then pushes batches.
+     */
+    public function ajax_lighten_start() {
+        $this->require_nonce();
+
+        $lighten = $this->lighten();
+        $result  = $lighten->start();
+
+        if ( is_wp_error( $result ) ) {
+            wp_send_json_error( $result->get_error_message(), 'active' === $result->get_error_code() ? 409 : 400 );
+        }
+
+        wp_send_json_success(
+            array(
+                'message'  => __( 'Aligerado iniciado. Puedes cerrar esta página.', 'webp-studio' ),
+                'progress' => $lighten->get_progress(),
+            )
+        );
+    }
+
+    /**
+     * Cancels the job. What was lightened stays lightened.
+     */
+    public function ajax_lighten_stop() {
+        $this->require_nonce();
+
+        $lighten = $this->lighten();
+        $lighten->stop();
+
+        wp_send_json_success(
+            array(
+                'message'  => __( 'Aligerado detenido.', 'webp-studio' ),
+                'progress' => $lighten->get_progress(),
+            )
+        );
+    }
+
+    /**
+     * Pushes a small batch from the screen, so the job advances without cron traffic.
+     */
+    public function ajax_lighten_batch() {
+        $this->require_nonce();
+
+        $lighten = $this->lighten();
+        $result  = $lighten->process( array( 'budget' => WP_Image_WebP_Converter_Lighten::AJAX_BUDGET ) );
+
+        wp_send_json_success(
+            array(
+                'result'   => $result,
+                'progress' => $lighten->get_progress(),
+                'message'  => sprintf(
+                    /* translators: 1: images checked in this call, 2: images lightened in this call. */
+                    __( 'Revisadas %1$d imágenes, %2$d aligeradas.', 'webp-studio' ),
+                    (int) $result['processed'],
+                    (int) $result['lightened']
+                ),
+            )
+        );
+    }
+
+    /**
+     * Restores the main files from their backups, for as long as the AJAX budget lasts.
+     */
+    public function ajax_lighten_restore() {
+        $this->require_nonce();
+
+        $lighten = $this->lighten();
+        $result  = $lighten->restore_all( WP_Image_WebP_Converter_Lighten::AJAX_BUDGET );
+
+        wp_send_json_success(
+            array(
+                'result'   => $result,
+                'progress' => $lighten->get_progress(),
+                'message'  => $this->lighten_job_message(
+                    $result,
+                    sprintf(
+                        /* translators: 1: images restored, 2: failed, 3: still to do. */
+                        __( 'Restauradas %1$d imágenes, %2$d con error, %3$d por restaurar.', 'webp-studio' ),
+                        (int) $result['restored'],
+                        (int) $result['failed'],
+                        (int) $result['remaining']
+                    )
+                ),
+            )
+        );
+    }
+
+    /**
+     * Deletes the backups. Irreversible, so it needs the confirm flag like the history purge.
+     */
+    public function ajax_lighten_purge() {
+        $this->require_nonce();
+
+        if ( ! $this->request_flag( 'confirm' ) ) {
+            wp_send_json_error( __( 'Borrar las copias necesita una confirmación explícita.', 'webp-studio' ), 400 );
+        }
+
+        $lighten = $this->lighten();
+        $result  = $lighten->purge_backups( WP_Image_WebP_Converter_Lighten::AJAX_BUDGET );
+
+        wp_send_json_success(
+            array(
+                'result'   => $result,
+                'progress' => $lighten->get_progress(),
+                'message'  => $this->lighten_job_message(
+                    $result,
+                    sprintf(
+                        /* translators: 1: backups deleted, 2: failed, 3: still to do. */
+                        __( 'Borradas %1$d copias, %2$d con error, %3$d por borrar.', 'webp-studio' ),
+                        (int) $result['deleted'],
+                        (int) $result['failed'],
+                        (int) $result['remaining']
+                    )
+                ),
+            )
+        );
+    }
+
+    /**
+     * Message for a restore or purge slice: the refusals first, the counters otherwise.
+     *
+     * @param array  $result  Result with a 'reason'.
+     * @param string $default Message when the slice ran.
+     * @return string
+     */
+    private function lighten_job_message( array $result, $default ) {
+        if ( 'active' === $result['reason'] ) {
+            return __( 'Hay un aligerado en curso. Detenlo antes de continuar.', 'webp-studio' );
+        }
+
+        if ( 'locked' === $result['reason'] ) {
+            return __( 'Ya hay otra ejecución en curso. Inténtalo de nuevo en unos segundos.', 'webp-studio' );
+        }
+
+        if ( 'context' === $result['reason'] ) {
+            return __( 'Solo se ejecuta desde esta pantalla o desde la línea de comandos.', 'webp-studio' );
+        }
+
+        return $default;
     }
 
     /**
@@ -2585,6 +2880,12 @@ function wp_image_webp_converter_activate() {
         );
     }
 
+    // The WebP lightener: no half-run job survives an activation, and the active flag
+    // exists (autoloaded) so page views never query a missing option.
+    wp_clear_scheduled_hook( 'wp_image_webp_converter_lighten_batch' );
+    update_option( 'wp_image_webp_converter_lighten_active', 0, true );
+    delete_option( 'wp_image_webp_converter_lighten_lock.lock' );
+
     // Generate the reference image used by the quality preview, so it exists before
     // anyone opens the settings page.
     $plugin = new WP_Image_WebP_Converter();
@@ -2622,5 +2923,10 @@ function wp_image_webp_converter_deactivate() {
 
     update_option( WP_Image_WebP_Converter_Queue::OPTION_WORKING, 0 );
     delete_option( WP_Image_WebP_Converter_Queue::LOCK_NAME . '.lock' );
+
+    // And for the WebP lightener. Its state is kept; the backups are never touched.
+    wp_clear_scheduled_hook( 'wp_image_webp_converter_lighten_batch' );
+    update_option( 'wp_image_webp_converter_lighten_active', 0, true );
+    delete_option( 'wp_image_webp_converter_lighten_lock.lock' );
 }
 register_deactivation_hook( __FILE__, 'wp_image_webp_converter_deactivate' );

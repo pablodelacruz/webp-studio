@@ -75,9 +75,19 @@
 
 /* ---------- Header ---------- */
 
+.wps-header {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 12px;
+}
+
+.wps-header h1 {
+	margin: 0;
+}
+
 .wps-header__badge {
 	display: inline-block;
-	margin-top: 8px;
 	padding: 4px 10px;
 	border-radius: 999px;
 	background: var(--wps-info-bg);
@@ -107,7 +117,8 @@
 	cursor: pointer;
 	font: inherit;
 	font-weight: 600;
-	padding: 10px 2px;
+	min-height: 40px;
+	padding: 8px 2px;
 	margin-bottom: -1px;
 }
 
@@ -153,17 +164,19 @@
 	.wps-grid--split {
 		grid-template-columns: 1.2fr 1fr;
 	}
-
-	.wps-grid--thirds {
-		grid-template-columns: repeat(3, 1fr);
-	}
 }
 
 @media (max-width: 959px) {
-	.wps-grid--split,
-	.wps-grid--thirds {
-		grid-template-columns: 1fr;
+	.wps-grid--split {
+		grid-template-columns: minmax(0, 1fr);
 	}
+}
+
+/* Three counters side by side, from phones up. */
+.wps-grid--metrics {
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 12px;
+	margin-top: 12px;
 }
 
 .wps-card {
@@ -175,10 +188,10 @@
 	min-width: 0;
 }
 
-.wps-card__hint {
+.wps-admin .wps-card__hint {
 	font-size: 12px;
 	color: var(--wps-muted);
-	margin: -6px 0 14px;
+	margin: 0 0 10px;
 }
 
 /* ---------- Library summary ---------- */
@@ -186,13 +199,13 @@
 .wps-metric {
 	background: var(--wps-metric-bg);
 	border-radius: var(--wps-radius-sm);
-	padding: 18px;
+	padding: 16px;
 	min-width: 0;
 }
 
 .wps-metric__value {
 	display: block;
-	font-size: 30px;
+	font-size: 28px;
 	font-weight: 700;
 	line-height: 1.1;
 	font-variant-numeric: tabular-nums;
@@ -205,7 +218,8 @@
 	font-size: 12px;
 	color: var(--wps-muted);
 	text-transform: uppercase;
-	letter-spacing: .4px;
+	letter-spacing: .3px;
+	overflow-wrap: break-word;
 }
 
 .wps-metric--pending .wps-metric__value {
@@ -237,17 +251,18 @@
 	background: var(--wps-success);
 }
 
-.wps-summary__line {
+.wps-admin .wps-summary__line {
 	display: flex;
 	flex-wrap: wrap;
 	gap: 8px;
 	align-items: center;
 	justify-content: space-between;
 	font-size: 13px;
+	margin: 0;
 }
 
 .wps-summary__percent {
-	font-weight: 600;
+	color: var(--wps-text);
 	font-variant-numeric: tabular-nums;
 }
 
@@ -329,21 +344,13 @@
 	padding-bottom: 0;
 }
 
-.wps-field__row {
-	display: flex;
-	gap: 16px;
-	align-items: center;
-	justify-content: space-between;
-	flex-wrap: wrap;
-}
-
 .wps-field__label {
 	font-weight: 600;
 	margin: 0;
 	color: var(--wps-text);
 }
 
-.wps-field__hint {
+.wps-admin .wps-field__hint {
 	display: block;
 	margin: 6px 0 0;
 	font-size: 12px;
@@ -351,13 +358,34 @@
 	max-width: 62ch;
 }
 
-.wps-radio {
-	display: block;
-	margin: 10px 0;
+/* Native checkbox / radio with a comfortable target. */
+.wps-check {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	min-height: 32px;
+	margin: 4px 0;
+	cursor: pointer;
 }
 
-.wps-radio input {
-	margin-right: 8px;
+.wps-check input {
+	margin: 0;
+	flex: 0 0 auto;
+}
+
+.wps-fieldset {
+	min-width: 0;
+	margin: 0;
+	padding: 0;
+	border: 0;
+}
+
+.wps-fieldset legend {
+	padding: 16px 0 6px;
+}
+
+.wps-check + .wps-field__hint {
+	margin-left: 26px;
 }
 
 /* ---------- Quality ---------- */
@@ -377,7 +405,7 @@
 .wps-quality input[type="range"] {
 	width: 100%;
 	height: 6px;
-	margin: 8px 0 0;
+	margin: 12px 0 0;
 	-webkit-appearance: none;
 	appearance: none;
 	background: linear-gradient(90deg, #d63638 0%, #dba617 50%, #00a32a 100%);
@@ -388,8 +416,8 @@
 .wps-quality input[type="range"]::-webkit-slider-thumb {
 	-webkit-appearance: none;
 	appearance: none;
-	width: 22px;
-	height: 22px;
+	width: 24px;
+	height: 24px;
 	border-radius: 50%;
 	background: #fff;
 	border: 3px solid var(--wps-primary);
@@ -415,25 +443,19 @@
 	margin-top: 6px;
 }
 
-.wps-quality__value {
-	flex: 0 0 64px;
-	text-align: center;
-	font-size: 22px;
-	font-weight: 600;
-	line-height: 1;
-	padding: 10px 0;
-	background: var(--wps-card);
-	border: 1px solid #c3c4c7;
+.wps-number {
+	flex: 0 0 84px;
+	width: 84px;
+	min-height: 36px;
+	padding: 4px 8px;
+	border: 1px solid #8c8f94;
 	border-radius: var(--wps-radius-btn);
-	font-variant-numeric: tabular-nums;
+	text-align: center;
 }
 
-.wps-quality__number {
-	flex: 0 0 76px;
-	padding: 8px;
-	border: 1px solid #c3c4c7;
-	border-radius: var(--wps-radius-btn);
-	text-align: center;
+.wps-number--wide {
+	flex-basis: 120px;
+	width: 120px;
 }
 
 .wps-presets {
@@ -572,8 +594,16 @@
 	border-radius: var(--wps-radius-btn);
 	background: var(--wps-card);
 	color: var(--wps-text);
-	padding: 9px 14px;
+	min-height: 38px;
+	padding: 6px 14px;
 	cursor: pointer;
+}
+
+.wps-btn[aria-pressed="true"] {
+	background: var(--wps-info-bg);
+	border-color: var(--wps-primary);
+	color: var(--wps-primary-dark);
+	font-weight: 600;
 }
 
 .wps-btn:hover:not(:disabled) {
@@ -614,19 +644,15 @@
 	flex-wrap: wrap;
 	gap: 10px;
 	align-items: center;
-	margin-top: 20px;
+	margin-top: 16px;
 }
 
-.wps-actions__note {
-	margin: 0;
-	font-size: 12px;
-}
 
 /* ---------- Job progress ---------- */
 
 .wps-job {
 	margin-top: 16px;
-	padding: 16px;
+	padding: 12px 16px;
 	border: 1px solid var(--wps-border);
 	border-radius: var(--wps-radius-sm);
 	background: var(--wps-metric-bg);
@@ -637,7 +663,17 @@
 	background: var(--wps-track);
 	border-radius: 999px;
 	overflow: hidden;
-	margin: 10px 0;
+	margin: 4px 0 10px;
+}
+
+.wps-admin .wps-job__text {
+	margin: 0;
+	font-size: 13px;
+}
+
+.wps-job[hidden],
+.wps-admin [hidden] {
+	display: none !important;
 }
 
 .wps-job__fill {
@@ -651,9 +687,9 @@
 /* ---------- Log ---------- */
 
 .wps-log {
-	max-height: 420px;
+	max-height: 480px;
 	overflow-y: auto;
-	margin: 0;
+	margin: 16px 0 0;
 	padding: 0;
 	list-style: none;
 }
@@ -686,11 +722,6 @@
 	padding: 12px 0;
 }
 
-.wps-log__more {
-	margin-top: 12px;
-	text-align: center;
-}
-
 /* ---------- Focus ---------- */
 
 .wps-admin :focus-visible {
@@ -713,24 +744,123 @@
 	border: 0;
 }
 
-.wps-truncate {
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
-}
-
-.wps-toggle-state {
-	margin-left: 8px;
-	font-weight: 600;
+.wps-admin .wps-feedback {
 	font-size: 13px;
-	color: #50575e;
+	margin: 8px 0 0;
+	min-height: 1.2em;
+	color: var(--wps-primary-dark);
 }
 
-.wps-feedback {
+.wps-feedback.is-error {
+	color: var(--wps-danger);
+	font-weight: 600;
+}
+
+/* ---------- Steps ---------- */
+
+.wps-steps {
+	display: grid;
+	gap: var(--wps-gap);
+	list-style: none;
+	margin: var(--wps-gap) 0 0;
+	padding: 0;
+}
+
+.wps-step__title {
+	margin-bottom: 4px;
+}
+
+.wps-admin .wps-step__why {
+	margin-bottom: 14px;
+}
+
+.wps-admin .wps-step__settings {
+	margin: 0;
+	font-size: 13px;
+}
+
+.wps-step--danger {
+	border-color: var(--wps-danger);
+	border-width: 2px;
+}
+
+.wps-admin .wps-step__tag {
+	display: inline-block;
+	margin: 0 0 4px;
+	padding: 2px 10px;
+	border-radius: 999px;
+	background: var(--wps-danger-bg);
+	color: var(--wps-danger);
 	font-size: 12px;
-	margin: 6px 0 0;
-	min-height: 1.2em;
-	color: var(--wps-primary);
+	font-weight: 600;
+}
+
+.wps-subsection {
+	padding: 16px 0;
+	border-top: 1px solid var(--wps-border);
+}
+
+.wps-subsection h3 {
+	margin-bottom: 4px;
+}
+
+.wps-details {
+	margin-top: 16px;
+	padding-top: 4px;
+	border-top: 1px solid var(--wps-border);
+}
+
+.wps-details > summary {
+	display: list-item;
+	min-height: 32px;
+	padding: 4px 0;
+	cursor: pointer;
+	font-weight: 600;
+	color: var(--wps-text);
+}
+
+.wps-details table {
+	margin-top: 8px;
+}
+
+.wps-log + .wps-actions {
+	margin-bottom: 20px;
+}
+
+.wps-skips {
+	margin: 0;
+	padding-left: 18px;
+	list-style: disc;
+}
+
+/* ---------- Small screens ---------- */
+
+@media (max-width: 782px) {
+	.wps-admin {
+		margin: 0 -10px;
+		padding: 16px 12px;
+	}
+
+	.wps-card {
+		padding: 16px;
+	}
+
+	.wps-nav {
+		gap: 16px;
+	}
+
+	.wps-metric {
+		padding: 12px;
+	}
+
+	.wps-metric__value {
+		font-size: 22px;
+	}
+
+	.wps-metric__label {
+		font-size: 11px;
+		letter-spacing: 0;
+	}
 }
 
 /* ---------- Reduced motion ---------- */
@@ -749,4 +879,37 @@
 	.wps-coverage__fill {
 		transition: none;
 	}
+}
+/* ---------- Spacing ---------- */
+
+.wps-panel {
+	padding-top: var(--wps-gap);
+}
+
+.wps-panel > .wps-grid:first-child {
+	margin-top: 0;
+}
+
+.wps-admin .wps-feedback:empty {
+	min-height: 0;
+	margin: 0;
+}
+
+.wps-grid--metrics + .wps-card__hint,
+.wps-actions + .wps-card__hint,
+.wps-coverage + .wps-summary__line {
+	margin-top: 12px;
+}
+
+.wps-step__head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 4px 12px;
+	margin-bottom: 4px;
+}
+
+.wps-step__head .wps-step__title,
+.wps-step__head .wps-step__tag {
+	margin: 0;
 }

@@ -136,7 +136,7 @@ jobs:
         # themselves and use user 1, which core install made the administrator.
         run: |
           set -euo pipefail
-          for suite in verify-runtime smoke-rewrite-queue regression-data-loss; do
+          for suite in verify-runtime smoke-rewrite-queue regression-data-loss lighten; do
             echo "== ${suite} =="
             wp eval-file "$GITHUB_WORKSPACE/webp-studio/tests/${suite}.php" --path="$WP_ROOT"
           done

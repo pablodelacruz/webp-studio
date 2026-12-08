@@ -97,6 +97,22 @@ function rd_attachment( $relative, $kind = 'truecolor' ) {
         $clear = imagecolorallocate( $image, 255, 255, 255 );
         imagecolortransparent( $image, $clear );
         imagefilledrectangle( $image, 100, 60, 220, 180, imagecolorallocate( $image, 200, 30, 30 ) );
+
+        // 2.2.0 keeps the original when the WebP does not weigh less, and a flat palette
+        // image is tiny as PNG/GIF. Noise outside the transparent corner makes the
+        // fixture photo-like (the corner is what the transparency checks read).
+        mt_srand( 7 );
+        $shades = array();
+        for ( $i = 0; $i < 48; $i++ ) {
+            $shades[] = imagecolorallocate( $image, mt_rand( 0, 255 ), mt_rand( 0, 255 ), mt_rand( 0, 255 ) );
+        }
+        for ( $y = 0; $y < 240; $y++ ) {
+            for ( $x = 0; $x < 320; $x++ ) {
+                if ( $x > 12 || $y > 12 ) {
+                    imagesetpixel( $image, $x, $y, $shades[ mt_rand( 0, 47 ) ] );
+                }
+            }
+        }
     } else {
         $image = imagecreatetruecolor( 640, 480 );
         imagefilledrectangle( $image, 0, 0, 639, 479, imagecolorallocate( $image, 20, 120, 200 ) );
